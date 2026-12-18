@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# agentbox: run Claude Code on a server you rent, so long agent runs survive a flaky
+# connection. Watch them from claude.ai/code or the Claude app, get a push notification when
+# they finish, and copy the results back with a backup and a rollback script. See README.md.
+set -euo pipefail
+VERSION=0.1.0
+
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
+  echo "agentbox needs bash 4.4 or later (macOS: brew install bash)." >&2; exit 1
+fi
+
+_self="${BASH_SOURCE[0]}"
+while [ -L "$_self" ]; do
+  _d="$(cd -P "$(dirname "$_self")" && pwd)"; _self="$(readlink "$_self")"
+  case "$_self" in /*) ;; *) _self="$_d/$_self" ;; esac
+done
+HERE="$(cd -P "$(dirname "$_self")" && pwd)"
+LIB="$HERE/lib"
+
+die()  { echo "agentbox: $*" >&2; exit 1; }
+note() { echo "== $*"; }
+q()    { printf "'%s'" "${1//\'/\'\\\'\'}"; }          # quote one word for the remote shell
+qa()   { local w; for w in "$@"; do q "$w"; printf ' '; done; }
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+
+# ---------------------------------------------------------------- the project ----------
+PROJECT_ARG=""
+if [ "${1:-}" = "-C" ] || [ "${1:-}" = "--project" ]; then
+  PROJECT_ARG="${2:-}"; [ -n "$PROJECT_ARG" ] || die "-C needs a folder"; shift 2
+fi
+find_root() {
+  local d up
+  d="$(cd "${PROJECT_ARG:-.}" 2>/dev/null && pwd)" || die "no such folder: $PROJECT_ARG"
+  [ -n "$PROJECT_ARG" ] && { echo "$d"; return; }
+  up="$d"
+  while :; do
+    [ -f "$up/.agentbox.conf" ] && { echo "$up"; return; }
+    [ "$up" = / ] && break
+    up="$(dirname "$up")"
+  done
+  git -C "$d" rev-parse --show-toplevel 2>/dev/null || echo "$d"
+}
+ROOT="$(find_root)"
+# Claude Code keys a project's memory folder by its path, with every other character as "-".
+KEY_NAME="$(printf '%s' "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')"
+
+# ---------------------------------------------------------------- configuration --------
+# Defaults, then ~/.config/agentbox/config (the server), then <project>/.agentbox.conf (what
+# travels), then AGENTBOX_HOST / _USER / _PORT / _KEY from the environment.
+for _v in HOST USER PORT KEY; do eval "_env_$_v=\${AGENTBOX_$_v-__unset__}"; done
+AGENTBOX_HOST=""; AGENTBOX_USER="root"; AGENTBOX_PORT=22; AGENTBOX_KEY="$HOME/.ssh/agentbox_ed25519"
+EXTRA_DIRS=(); EXCLUDE=(); NO_PULL=(); SQLITE_DBS=(); ENV_FILES=(); ENV_STRIP_KEYS=(); ENV_APPEND=""
+PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUDE_MEMORY=yes
+NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
+SESSION_NAME=""; BACKUP_DIR=""; SERVER_NOTES=""
+GLOBAL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox/config"
+PROJECT_CONF="$ROOT/.agentbox.conf"
+# shellcheck disable=SC1090
+[ -f "$GLOBAL_CONF" ] && . "$GLOBAL_CONF"
+# shellcheck disable=SC1090
+[ -f "$PROJECT_CONF" ] && . "$PROJECT_CONF"
+for _v in HOST USER PORT KEY; do eval "[ \"\$_env_$_v\" = __unset__ ] || AGENTBOX_$_v=\"\$_env_$_v\""; done
+[ -n "$SESSION_NAME" ] || SESSION_NAME="$(basename "$ROOT" | sed 's/[^A-Za-z0-9_-]/-/g')"
+STATE="${AGENTBOX_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agentbox/$KEY_NAME}"
+abspath() {  # a path from the config: absolute, ~/…, or relative to the project folder
+  case "$1" in /*) echo "$1" ;; "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$ROOT/$1" ;; esac
+}
+if [ -n "$BACKUP_DIR" ]; then BACKUP_DIR="$(abspath "$BACKUP_DIR")"; else BACKUP_DIR="$STATE/backups"; fi
+UNITS=("$ROOT"); for _d in "${EXTRA_DIRS[@]}"; do UNITS+=("$(abspath "${_d%/}")"); done
+unit_id() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/_/g'; }
+
+# ---------------------------------------------------------------- the connection -------
+SSH_OPTS=(-p "$AGENTBOX_PORT" -i "$AGENTBOX_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20)
+if [ -n "${AGENTBOX_SSH_OPTS:-}" ]; then read -ra _x <<< "$AGENTBOX_SSH_OPTS"; SSH_OPTS+=("${_x[@]}"); fi
+RSH="ssh"; for _o in "${SSH_OPTS[@]}"; do RSH+=" '$_o'"; done     # rsync -e splits on spaces, honours quotes
+need_host() { [ -n "$AGENTBOX_HOST" ] || die "no server set: put its address in AGENTBOX_HOST in $GLOBAL_CONF (agentbox init writes the file)."; }
+DEST() { echo "$AGENTBOX_USER@$AGENTBOX_HOST"; }
+r()  { need_host; ssh "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
+rt() { need_host; ssh -t "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
+RPATH='export PATH="$HOME/.local/bin:$PATH";'
+retry() {  # rsync resumes (--partial), so a retry after a dropped connection carries on
+  local n=0
+  until "$@"; do
+    n=$((n + 1)); [ "$n" -ge 6 ] && die "gave up after 6 tries: $1 …"
+    echo "   connection problem; trying again in 20 s ($n/6)…" >&2; sleep 20
+  done
+}
+check_rsync() {   # GNU rsync 3+; macOS's own rsync is 2.6.9 or openrsync
+  local v; v="$(rsync --version 2>/dev/null || true)"
+  [[ "${v%%$'\n'*}" =~ ^rsync\ +version\ +v?([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 3 ] \
+    || die "agentbox needs rsync 3 or later on this computer (macOS: brew install rsync)."
+}
+RS=(-rlptD -s)   # archive without owners (the two machines' users differ); -s keeps odd names whole
+remote_mkdirs() {  # make folders on the server, through sudo where the user can't
+  local cmd='for d in "$@"; do [ -d "$d" ] && continue; mkdir -p "$d" 2>/dev/null || { sudo -n mkdir -p "$d" && sudo -n chown "$(id -u):$(id -g)" "$d"; } || { echo "cannot create $d on the server" >&2; exit 1; }; done'
+  r "bash -c $(q "$cmd") mkdirs $(qa "$@")"
+}
+
+# ---------------------------------------------------------------- what travels ---------
+BUILTIN_EXCLUDES=(--exclude=node_modules/ --exclude=__pycache__/ --exclude='*.pyc' --exclude=.DS_Store)
+# The --exclude arguments for one folder: the built-ins and EXCLUDE, plus the venvs, databases,
+# env files and other synced folders inside it (those are rebuilt, sent separately, or synced
+# on their own).
+unit_excludes() {
+  local u="$1" p a out=("${BUILTIN_EXCLUDES[@]}")
+  for p in "${EXCLUDE[@]}"; do out+=("--exclude=$p"); done
+  for p in "${PYTHON_VENVS[@]}"; do a="$(abspath "${p%/}")"; [[ "$a" == "$u"/* ]] && out+=("--exclude=/${a#"$u"/}/"); done
+  for p in "${SQLITE_DBS[@]}"; do a="$(abspath "$p")"; [[ "$a" == "$u"/* ]] && out+=("--exclude=/${a#"$u"/}" "--exclude=/${a#"$u"/}-*"); done
+  for p in "${ENV_FILES[@]}"; do a="$(abspath "$p")"; [[ "$a" == "$u"/* ]] && out+=("--exclude=/${a#"$u"/}"); done
+  for a in "${UNITS[@]}"; do [[ "$a" == "$u"/* ]] && out+=("--exclude=/${a#"$u"/}/"); done
+  printf '%s\n' "${out[@]}"
+}
+pull_excludes() {  # on the way back, also .git (commits stay where they're made) and NO_PULL
+  local p
+  unit_excludes "$1"; echo "--exclude=/.git/"
+  for p in "${NO_PULL[@]}"; do echo "--exclude=$p"; done
+}
+running_session() { r "tmux has-session -t $(q "$SESSION_NAME") 2>/dev/null"; }
+
+# ---------------------------------------------------------------- commands -------------
+cmd_help() {
+  echo "agentbox $VERSION: run Claude Code agents on your own server. Project: $ROOT"
+  sed -n '/^## Commands/,/^## /p' "$HERE/README.md" | sed '1d;$d' | grep -v '^```'
+}
+
+cmd_init() {
+  note "Project: $ROOT"
+  if [ ! -f "$AGENTBOX_KEY" ]; then
+    mkdir -p "$(dirname "$AGENTBOX_KEY")"
+    ssh-keygen -q -t ed25519 -N '' -C "agentbox" -f "$AGENTBOX_KEY"
+    echo "   made an SSH key for the server: $AGENTBOX_KEY"
+  fi
+  if [ ! -f "$GLOBAL_CONF" ]; then
+    mkdir -p "$(dirname "$GLOBAL_CONF")"
+    cat > "$GLOBAL_CONF" <<EOF
+# agentbox: your server, shared by every project. See the agentbox README.
+AGENTBOX_HOST=""                       # the server's IP address or hostname
+AGENTBOX_USER="root"                   # or the sudo user your provider gives you (e.g. ubuntu)
+AGENTBOX_PORT=22
+AGENTBOX_KEY="$AGENTBOX_KEY"
+EOF
+    echo "   wrote $GLOBAL_CONF: put the server's address in it"
+  fi
+  if [ -f "$PROJECT_CONF" ]; then
+    echo "   $PROJECT_CONF already exists; left as it is"
+  else
+    python3 "$LIB/detect.py" "$ROOT" > "$PROJECT_CONF"
+    echo "   wrote $PROJECT_CONF from what this project holds: read it and adjust"
+  fi
+  if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    local ex; ex="$(git -C "$ROOT" rev-parse --git-path info/exclude)"
+    case "$ex" in /*) ;; *) ex="$ROOT/$ex" ;; esac
+    mkdir -p "$(dirname "$ex")"
+    if ! grep -qxF '/.agentbox.conf' "$ex" 2>/dev/null; then
+      echo '/.agentbox.conf' >> "$ex"; echo "   kept .agentbox.conf out of git (.git/info/exclude)"
+    fi
+  fi
+  echo
+  echo "The public key to give your server provider:"
+  echo "  $(cat "$AGENTBOX_KEY.pub")"
+  echo
+  echo "Then: agentbox setup, agentbox push, agentbox login (once), agentbox start"
+}
+
+cmd_setup() {
+  need_host; check_rsync
+  if [ "${1:-}" = --claude-only ]; then claude_config; return; fi
+  [ $# -eq 0 ] || die "unknown option $1"
+  note "Installing what agents need on $AGENTBOX_HOST (a few minutes)"
+  local tz="$TIMEZONE"
+  if [ -z "$tz" ]; then
+    tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    [ -n "$tz" ] || tz="$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p')"
+  fi
+  r 'mkdir -p "$HOME/.agentbox"'
+  retry rsync -z -e "$RSH" "$LIB/server-setup.sh" "$(DEST):.agentbox/server-setup.sh"
+  r "NODE_MAJOR=$(q "$NODE_MAJOR") INSTALL_CHROME=$(q "$INSTALL_CHROME") INSTALL_DOCKER=$(q "$INSTALL_DOCKER") FIREWALL=$(q "$FIREWALL") SSH_PORT=$(q "$AGENTBOX_PORT") TIMEZONE=$(q "$tz") bash .agentbox/server-setup.sh"
+  claude_config
+  echo
+  echo "Server ready. Next: agentbox push, then agentbox login (once)."
+}
+
+claude_config() {
+  note "Claude settings on the server: push notifications, standing instructions"
+  python3 - "$TMPD/settings.json" "$COPY_CLAUDE_HOOKS" <<'PY'
+import json, os, sys
+out = {'autoContinueAtUsageLimit': True,
+       'agentPushNotifEnabled': True,      # /config: "Push when Claude decides"
+       'inputNeededNotifEnabled': True}    # /config: "Push when actions required"
+if sys.argv[2] == 'yes':
+    p = os.path.expanduser('~/.claude/settings.json')
+    if os.path.exists(p):
+        src = json.load(open(p))
+        if 'hooks' in src:
+            out['hooks'] = src['hooks']
+json.dump(out, open(sys.argv[1], 'w'), indent=2)
+PY
+  sed '/^<!-- notes -->$/,$d' "$LIB/server-CLAUDE.md" > "$TMPD/general.md"
+  : > "$TMPD/project.md"
+  if [ -n "$SERVER_NOTES" ]; then
+    printf '## When working in %s\n\n%s\n' "$ROOT" "$SERVER_NOTES" > "$TMPD/project.md"
+  fi
+  local x
+  r 'mkdir -p "$HOME/.claude" "$HOME/.agentbox"'
+  retry rsync -z -e "$RSH" "$TMPD/settings.json" "$TMPD/general.md" "$TMPD/project.md" "$(DEST):.agentbox/"
+  for x in "${CLAUDE_EXTRA[@]}"; do
+    [ -e "$HOME/.claude/$x" ] || { echo "   (skipped ~/.claude/$x: not found here)"; continue; }
+    r "mkdir -p $(q ".claude/$(dirname "$x")")"
+    retry rsync "${RS[@]}" -z -e "$RSH" --exclude=__pycache__/ "$HOME/.claude/${x%/}" "$(DEST):.claude/$(dirname "$x")/"
+  done
+  r "KEY=$(q "$KEY_NAME") python3 -" <<'PY'
+import json, os, re
+h = os.path.expanduser('~')
+p = os.path.join(h, '.claude/settings.json')
+cur = json.load(open(p)) if os.path.exists(p) else {}
+cur.update(json.load(open(os.path.join(h, '.agentbox/settings.json'))))
+json.dump(cur, open(p, 'w'), indent=2)
+
+def put(text, tag, body):
+    start, end = f'<!-- agentbox:{tag}:start -->', f'<!-- agentbox:{tag}:end -->'
+    pat = re.compile(re.escape(start) + r'.*?' + re.escape(end) + r'\n?', re.S)
+    block = f'{start}\n{body.strip()}\n{end}\n' if body.strip() else ''
+    if pat.search(text):
+        return pat.sub(lambda m: block, text)
+    return text + ('\n' if text and not text.endswith('\n') else '') + block
+
+md = os.path.join(h, '.claude/CLAUDE.md')
+text = open(md).read() if os.path.exists(md) else ''
+text = put(text, 'general', open(os.path.join(h, '.agentbox/general.md')).read())
+text = put(text, 'project:' + os.environ['KEY'], open(os.path.join(h, '.agentbox/project.md')).read())
+open(md, 'w').write(text)
+print('   ~/.claude/settings.json:', ', '.join(sorted(cur)))
+print('   ~/.claude/CLAUDE.md: agentbox instructions updated')
+PY
+}
+
+cmd_push() {
+  need_host; check_rsync
+  local force=no a u h p
+  for a in "$@"; do case "$a" in --force) force=yes ;; *) die "unknown option $a" ;; esac; done
+  local marker=".agentbox/unpulled-$KEY_NAME" waiting
+  waiting="$(r "cat $marker 2>/dev/null || echo none")" || die "can't reach $AGENTBOX_HOST."
+  if [ "$waiting" != none ] && [ "$force" != yes ]; then
+    die "the server has results for this project that you haven't pulled (session started $waiting). Run 'agentbox pull' first, or 'agentbox push --force' to overwrite them."
+  fi
+  for u in "${UNITS[@]}"; do [ -d "$u" ] || die "not a folder: $u"; done
+
+  note "Recording this computer's files (to tell your edits from the server's when you pull)"
+  for u in "${UNITS[@]}"; do
+    mapfile -t ex < <(pull_excludes "$u")
+    rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$TMPD/base-$(unit_id "$u").txt"
+  done
+
+  local dirs=("${UNITS[@]}")
+  for p in "${SQLITE_DBS[@]}" "${ENV_FILES[@]}"; do dirs+=("$(dirname "$(abspath "$p")")"); done
+  remote_mkdirs "${dirs[@]}" .agentbox
+
+  note "Copying ${#UNITS[@]} folder(s): the first push sends everything, later ones only changes"
+  for u in "${UNITS[@]}"; do
+    echo "   $u"
+    mapfile -t ex < <(unit_excludes "$u")
+    retry rsync "${RS[@]}" -z --partial --delete -e "$RSH" "${ex[@]}" "$u/" "$(DEST):$u/"
+  done
+
+  if [ "${#SQLITE_DBS[@]}" -gt 0 ]; then
+    note "SQLite databases, as consistent snapshots (safe while your app has them open)"
+    for p in "${SQLITE_DBS[@]}"; do
+      a="$(abspath "$p")"; [ -f "$a" ] || { echo "   (skipped $a: not found)"; continue; }
+      python3 - "$a" "$TMPD/db" <<'PY'
+import sqlite3, sys, urllib.parse
+src = sqlite3.connect('file:' + urllib.parse.quote(sys.argv[1]) + '?mode=ro', uri=True)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst); dst.close(); src.close()
+PY
+      # A leftover -wal from the server's old copy would be replayed into the new file.
+      r "rm -f $(qa "$a-wal" "$a-shm" "$a-journal")"
+      retry rsync -z --partial --chmod=F600 -e "$RSH" "$TMPD/db" "$(DEST):$a"
+      rm -f "$TMPD/db"; echo "   $a"
+    done
+  fi
+
+  if [ "${#ENV_FILES[@]}" -gt 0 ]; then
+    note "Env files, without: ${ENV_STRIP_KEYS[*]:-(nothing stripped)}"
+    for p in "${ENV_FILES[@]}"; do
+      a="$(abspath "$p")"; [ -f "$a" ] || { echo "   (skipped $a: not found)"; continue; }
+      python3 - "$a" "$TMPD/env" "${ENV_STRIP_KEYS[@]}" <<'PY'
+import re, sys
+src, dst, keys = sys.argv[1], sys.argv[2], set(sys.argv[3:])
+key = re.compile(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=')
+with open(src) as f, open(dst, 'w') as out:
+    for line in f:
+        m = key.match(line)
+        if not (m and m.group(1) in keys):
+            out.write(line)
+PY
+      [ -n "$ENV_APPEND" ] && printf '\n# Added by agentbox for the server\n%s\n' "$ENV_APPEND" >> "$TMPD/env"
+      retry rsync -z --chmod=F600 -e "$RSH" "$TMPD/env" "$(DEST):$a"
+      rm -f "$TMPD/env"; echo "   $a"
+    done
+  fi
+
+  if [ "$SYNC_CLAUDE_MEMORY" = yes ] && [ -d "$HOME/.claude/projects/$KEY_NAME/memory" ]; then
+    note "Claude's memory for this project (the newer copy of each file wins)"
+    r "mkdir -p .claude/projects/$KEY_NAME/memory"
+    retry rsync "${RS[@]}" -z --update -e "$RSH" "$HOME/.claude/projects/$KEY_NAME/memory/" "$(DEST):.claude/projects/$KEY_NAME/memory/"
+  fi
+
+  if [ "${AGENTBOX_SKIP_BUILD:-}" != 1 ] && [ $(( ${#PYTHON_VENVS[@]} + ${#NODE_DIRS[@]} )) -gt 0 ]; then
+    note "Python venvs and node_modules: rebuilt on the server where their package lists changed"
+    local specs=() ver
+    for p in "${PYTHON_VENVS[@]}"; do
+      a="$(abspath "${p%/}")"; [ -x "$a/bin/python" ] || { echo "   (skipped venv $a: no bin/python here)"; continue; }
+      h="$(unit_id "$a")"
+      "$a/bin/python" -m pip freeze --exclude-editable > "$TMPD/req" 2>/dev/null || "$a/bin/python" -m pip freeze > "$TMPD/req"
+      ver="$("$a/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+      retry rsync -z -e "$RSH" "$TMPD/req" "$(DEST):.agentbox/req-$h.txt"
+      specs+=("venv|$a|.agentbox/req-$h.txt|$ver")
+    done
+    for p in "${NODE_DIRS[@]}"; do specs+=("node|$(abspath "${p%/}")||"); done
+    [ "${#specs[@]}" -gt 0 ] && r "$RPATH bash -s -- $(qa "${specs[@]}")" < "$LIB/server-build.sh"
+  fi
+
+  mkdir -p "$STATE"
+  for u in "${UNITS[@]}"; do h="$(unit_id "$u")"; mv "$TMPD/base-$h.txt" "$STATE/base-$h.txt"; done
+  date '+%Y-%m-%d %H:%M' > "$STATE/last-push"
+  echo
+  echo "Pushed. Start Claude on the server with: agentbox start"
+}
+
+cmd_login() {
+  echo "Claude opens on the server. Type /login, open the link it prints in a browser here,"
+  echo "sign in, paste the code back, trust the folder if asked, then type /exit."
+  echo "Sign in to the Claude app on your phone with the same account, so it can get pushes."
+  rt "$RPATH cd $(q "$ROOT") && claude"
+}
+
+cmd_start() {
+  [ $# -eq 0 ] || SESSION_NAME="$1"
+  if running_session; then
+    echo "Session '$SESSION_NAME' is already running: watch it in claude.ai/code, the Claude app, or 'agentbox attach'."
+    return 0
+  fi
+  local inner='export PATH="$HOME/.local/bin:$PATH"; claude --remote-control; exec bash -l'
+  r "tmux new-session -d -s $(q "$SESSION_NAME") -c $(q "$ROOT") -x 200 -y 50 $(q "$inner") && date '+%Y-%m-%d %H:%M' > .agentbox/unpulled-$KEY_NAME"
+  echo "Started '$SESSION_NAME' on the server. In a few seconds:"
+  echo "  - open claude.ai/code or the Claude app, pick the session and give it the task; or"
+  echo "  - 'agentbox attach' for the terminal itself (Ctrl-b then d leaves it running)."
+  sleep 8
+  r "tmux capture-pane -p -t $(q "$SESSION_NAME") | grep -v '^[[:space:]]*\$' | tail -12" || true
+}
+
+cmd_attach() { [ $# -eq 0 ] || SESSION_NAME="$1"; rt "tmux attach -t $(q "$SESSION_NAME")"; }
+
+cmd_status() {
+  r "KEY=$(q "$KEY_NAME") bash -s" <<'REMOTE'
+echo "Server time $(date '+%Y-%m-%d %H:%M %Z') · load $(cut -d' ' -f1-3 /proc/loadavg) · memory free $(free -h | awk '/Mem:/{print $7}') · disk free $(df -h "$HOME" | awk 'NR==2{print $4}')"
+[ -f "$HOME/.agentbox/unpulled-$KEY" ] && echo "This project has results waiting to be pulled (session started $(cat "$HOME/.agentbox/unpulled-$KEY"))."
+if ! tmux ls >/dev/null 2>&1; then echo "No sessions running."; exit 0; fi
+for s in $(tmux ls -F '#S'); do
+  echo; echo "== session $s"
+  tmux capture-pane -p -t "$s" | grep -v '^[[:space:]]*$' | tail -15
+done
+REMOTE
+}
+
+cmd_stop() {
+  [ $# -eq 0 ] || SESSION_NAME="$1"
+  local a
+  read -r -p "Stop session '$SESSION_NAME' on the server (whatever it is running stops too)? [y/N] " a
+  [ "$a" = y ] || { echo "Left running."; return 0; }
+  r "tmux kill-session -t $(q "$SESSION_NAME")" && echo "Stopped. Its results are still on the server: agentbox pull."
+}
+
+cmd_tunnel() {
+  need_host
+  [ $# -gt 0 ] || die "which port? e.g. agentbox tunnel 5173  (or 8080:5173 to choose the local port)"
+  local args=() urls=() p l rp
+  for p in "$@"; do
+    case "$p" in
+      *:*) l="${p%%:*}"; rp="${p#*:}" ;;
+      *) rp="$p"; l=$((p + 10000)); [ "$l" -le 65535 ] || l="$p" ;;
+    esac
+    [[ "$l$rp" =~ ^[0-9]+$ ]] || die "not a port: $p"
+    args+=(-L "127.0.0.1:$l:127.0.0.1:$rp"); urls+=("http://localhost:$l (server port $rp)")
+  done
+  printf 'Open %s\n' "${urls[@]}"
+  echo "Ctrl-C closes the tunnel."
+  ssh -N "${SSH_OPTS[@]}" "${args[@]}" "$(DEST)"
+}
+
+cmd_pull() {
+  need_host; check_rsync
+  local apply=no force=no a u h rc conflicts=0 nobase=0
+  for a in "$@"; do case "$a" in --apply) apply=yes ;; --force) force=yes ;; *) die "unknown option $a" ;; esac; done
+  local ts; ts="$(date +%Y%m%d-%H%M%S)"
+  local plan="$STATE/pull-$ts"; mkdir -p "$plan"
+  note "Comparing the server with this computer (nothing is copied yet)"
+  local present=()
+  for u in "${UNITS[@]}"; do
+    h="$(unit_id "$u")"
+    if ! r "test -d $(q "$u")"; then echo "-- $u: not on the server (never pushed); skipped"; continue; fi
+    present+=("$u")
+    mapfile -t ex < <(pull_excludes "$u")
+    retry rsync "${RS[@]}" --list-only -e "$RSH" "${ex[@]}" "$(DEST):$u/" > "$plan/$h.server"
+    rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$plan/$h.local"
+    retry rsync "${RS[@]}" --delete --dry-run --itemize-changes -e "$RSH" "${ex[@]}" "$(DEST):$u/" "$u/" > "$plan/$h.itemize"
+    echo "-- $u"
+    rc=0; python3 "$LIB/manifest.py" plan "$plan/$h" "$STATE/base-$h.txt" || rc=$?
+    case "$rc" in 0) ;; 3) conflicts=1 ;; 4) nobase=1 ;; *) die "couldn't compare $u" ;; esac
+  done
+  if [ "$apply" != yes ]; then
+    echo
+    echo "Nothing copied. 'agentbox pull --apply' copies these here, with a backup and a rollback script."
+    return 0
+  fi
+  if [ "$nobase" = 1 ] && [ "$force" != yes ]; then
+    die "there's no record of a push from this computer, so your own edits since then can't be told apart from the server's. Check the list above, then 'agentbox pull --apply --force' (the server's version wins; yours goes to the backup)."
+  fi
+  if [ "$conflicts" = 1 ] && [ "$force" != yes ]; then
+    die "the files under CONFLICTS changed here and on the server since the last push or pull. Nothing was copied. Save your versions if you need them, then 'agentbox pull --apply --force' (the server's version wins; yours goes to the backup)."
+  fi
+
+  local bk="$BACKUP_DIR/pull-$ts"; mkdir -p "$bk"
+  note "Copying (old versions of every file changed or removed go to $bk)"
+  { echo '#!/usr/bin/env bash'; echo "# Undo the agentbox pull of $ts."; echo 'set -euo pipefail'; } > "$bk/rollback.sh"
+  for u in "${present[@]}"; do
+    h="$(unit_id "$u")"
+    mapfile -t ex < <(pull_excludes "$u")
+    [ -f "$STATE/base-$h.txt" ] && cp "$STATE/base-$h.txt" "$bk/$h.base-before"
+    retry rsync "${RS[@]}" --delete --backup --backup-dir="$bk/$h" --itemize-changes -e "$RSH" \
+      "${ex[@]}" --exclude-from="$plan/$h.keep" "$(DEST):$u/" "$u/" > "$bk/$h.applied"
+    python3 "$LIB/manifest.py" applied "$bk/$h.applied" "$bk/$h"
+    rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$plan/$h.after"
+    python3 "$LIB/manifest.py" rebase "$plan/$h.after" "$plan/$h.server" "$plan/$h.keep-names" "$STATE/base-$h.txt"
+    {
+      printf '\n# %s\n' "$u"
+      printf 'if [ -d %q ]; then rsync -rlptD %q %q; fi\n' "$bk/$h" "$bk/$h/" "$u/"
+      printf 'while IFS= read -r f; do [ -n "$f" ] && rm -f -- %q/"$f"; done < %q\n' "$u" "$bk/$h.new-files"
+      printf 'while IFS= read -r d; do [ -n "$d" ] && rmdir -- %q/"$d" 2>/dev/null || true; done < %q\n' "$u" "$bk/$h.new-dirs"
+      if [ -f "$bk/$h.base-before" ]; then printf 'cp %q %q\n' "$bk/$h.base-before" "$STATE/base-$h.txt"; fi
+    } >> "$bk/rollback.sh"
+    echo "   $u: $(wc -l < "$bk/$h.changed") file(s) updated, $(wc -l < "$bk/$h.new-files") new, $(wc -l < "$bk/$h.removed") removed"
+  done
+  echo 'echo "Rolled back. (A pull offers the server'"'"'s changes again.)"' >> "$bk/rollback.sh"
+  chmod +x "$bk/rollback.sh"
+  if [ "$SYNC_CLAUDE_MEMORY" = yes ] && r "test -d .claude/projects/$KEY_NAME/memory"; then
+    mkdir -p "$HOME/.claude/projects/$KEY_NAME/memory"
+    retry rsync "${RS[@]}" --update -e "$RSH" "$(DEST):.claude/projects/$KEY_NAME/memory/" "$HOME/.claude/projects/$KEY_NAME/memory/"
+  fi
+  if running_session; then
+    echo "   (session '$SESSION_NAME' is still running; pull again when it's done)"
+  else
+    r "rm -f .agentbox/unpulled-$KEY_NAME"
+  fi
+  echo
+  echo "Pulled. To undo: bash $bk/rollback.sh"
+  cat "$bk"/*.new-files 2>/dev/null | grep -E '(^|/)migrations?/' | sed 's/^/  new migration file: /' || true
+  if cat "$bk"/*.changed "$bk"/*.new-files 2>/dev/null | grep -qE '(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile\.lock|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Gemfile\.lock|go\.sum|Cargo\.lock)$'; then
+    echo "  Dependency files changed: reinstall them here."
+  fi
+}
+
+cmd_update() {
+  git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1 || die "this copy isn't a git checkout; reinstall agentbox to update it."
+  git -C "$HERE" pull --ff-only --quiet && echo "agentbox $(bash "$HERE/agentbox" version)"
+}
+
+case "${1:-help}" in
+  init)    shift; cmd_init "$@" ;;
+  setup)   shift; cmd_setup "$@" ;;
+  push)    shift; cmd_push "$@" ;;
+  login)   shift; cmd_login "$@" ;;
+  start)   shift; cmd_start "$@" ;;
+  attach)  shift; cmd_attach "$@" ;;
+  status)  shift; cmd_status "$@" ;;
+  stop)    shift; cmd_stop "$@" ;;
+  tunnel)  shift; cmd_tunnel "$@" ;;
+  pull)    shift; cmd_pull "$@" ;;
+  ssh)     shift; rt "$@" ;;
+  update)  shift; cmd_update "$@" ;;
+  version|--version) echo "$VERSION" ;;
+  help|-h|--help) cmd_help ;;
+  *) die "unknown command '$1' (try: agentbox help)" ;;
+esac

@@ -1,0 +1,206 @@
+# agentbox
+
+Run Claude Code on a server you rent, so long agent runs keep going when your own connection
+drops. Watch them from [claude.ai/code](https://claude.ai/code) or the Claude app, get a push
+notification on your phone when they finish, and copy the results back to your computer with
+a backup and a one-command undo.
+
+```
+agentbox push      # send your project to the server
+agentbox start     # start Claude there, with Remote Control on
+                   # ...give it the task from your phone or browser, close the laptop...
+agentbox pull      # see what changed on the server
+agentbox pull --apply
+```
+
+It is one bash script plus a few helpers. It uses ssh, rsync, tmux and Claude Code's own
+Remote Control. There is no service to run and no account to make, apart from the server.
+
+## How it works
+
+- **Same paths on both machines.** Your project goes to the same absolute path on the
+  server, so git worktrees, scripts that name paths, and Claude's memory for the project
+  (kept by path) all work there unchanged.
+- **Claude runs in tmux** with `claude --remote-control`. Closing your laptop, or losing Wi-Fi,
+  doesn't touch it. The session shows up in claude.ai/code and in the Claude app, where you
+  can read it and type to it.
+- **Notifications** use Claude Code's push notifications. `agentbox setup` turns them on, and
+  adds standing instructions on the server telling Claude to notify you when a long run ends,
+  fails, stops at a usage limit, or needs a decision.
+- **Pulls are three-way.** agentbox records your files at each push. On a pull, a file you
+  changed here that the server didn't touch is kept as yours. A file changed on both sides is
+  a conflict, and nothing is copied until you decide. Every pull saves the old versions and
+  writes a `rollback.sh`.
+- **Secrets stay put.** Env files are sent without the keys you list (for example the
+  mail login, so agents can't send real email), and the server lets in only SSH.
+
+## What you need
+
+- **Your computer:** Linux, macOS, or Windows with WSL. bash 4.4 or later, rsync 3 or later,
+  ssh, git and Python 3. On macOS: `brew install bash rsync`.
+- **A server:** Debian or Ubuntu (Ubuntu 24.04 is tested), reachable by SSH as root or as a
+  user with passwordless sudo. 4 CPUs, 8–16 GB of memory and 80 GB of disk suit most projects.
+  Any provider works: Hetzner, DigitalOcean, Vultr, Linode, AWS Lightsail and so on.
+- **A Claude account** that can use Claude Code with Remote Control, and the Claude app on
+  your phone, signed in to the same account, for push notifications.
+
+## Install
+
+```
+curl -fsSL https://raw.githubusercontent.com/Mrinfallable/agentbox/main/install.sh | bash
+```
+
+Or from a clone: `git clone https://github.com/Mrinfallable/agentbox.git && cd agentbox &&
+./install.sh`. Either way it puts an `agentbox` command in `~/.local/bin`. Nothing needs root.
+`agentbox update` updates it.
+
+## First run
+
+1. In your project's folder: `agentbox init`. This makes an SSH key, writes
+   `~/.config/agentbox/config` (your server) and `.agentbox.conf` (this project), and prints
+   the public key.
+2. Rent the server. Give the provider that public key, and choose Ubuntu 24.04.
+3. Put the server's address in `~/.config/agentbox/config` (`AGENTBOX_HOST=...`). If the
+   provider gives you a user other than root, set `AGENTBOX_USER` too.
+4. Read `.agentbox.conf`. `init` filled it in from what your project holds: databases, env
+   files, venvs and Node.js projects. Check what it strips from env files, and add any
+   folders and patterns it can't guess.
+5. `agentbox setup`. It installs Node.js, Chrome, Docker, a firewall, swap and Claude Code,
+   and sets Claude up for notifications. This takes a few minutes, once per server.
+6. `agentbox push`. The first push sends everything; later pushes send only changes.
+7. `agentbox login`. Claude opens on the server: type `/login`, open the link on your
+   computer, sign in, paste the code back, then `/exit`. Once per server.
+8. `agentbox start`. Open claude.ai/code or the Claude app, pick the session, and give it work.
+
+## Commands
+
+```
+agentbox init              set up this project: SSH key, config files, the key to give your provider
+agentbox setup             install what agents need on the server (once per server; safe to repeat)
+agentbox setup --claude-only   only refresh Claude's settings and instructions there (after editing SERVER_NOTES)
+agentbox push [--force]    send the project: files, database snapshots, env files, memory, packages
+agentbox login             sign Claude in on the server (once)
+agentbox start [name]      start Claude with Remote Control in a tmux session on the server
+agentbox status            server load, running sessions and their last lines, unpulled results
+agentbox attach [name]     the session's terminal (Ctrl-b then d leaves it running)
+agentbox stop [name]       stop a session (asks first)
+agentbox tunnel PORT...    open a dev server running on the server: 5173 -> localhost:15173
+agentbox pull              show what changed on the server; copies nothing
+agentbox pull --apply      copy the changes here, with a backup and rollback.sh
+agentbox ssh [command]     a shell on the server, or run one command there
+agentbox update            update agentbox itself
+agentbox -C DIR <command>  act on the project in DIR instead of the current folder
+```
+
+The project is the folder holding `.agentbox.conf`, found by walking up from where you are;
+failing that, the git repository you are in.
+
+## Configuration
+
+**`~/.config/agentbox/config`**, shared by every project:
+
+| Setting | Default | What it is |
+|---|---|---|
+| `AGENTBOX_HOST` | none | the server's IP address or hostname |
+| `AGENTBOX_USER` | `root` | the user to connect as; it needs passwordless sudo if it isn't root |
+| `AGENTBOX_PORT` | `22` | the SSH port |
+| `AGENTBOX_KEY` | `~/.ssh/agentbox_ed25519` | the SSH key |
+
+Environment variables of the same names override the file. `AGENTBOX_SSH_OPTS`, in the file or
+the environment, adds ssh options, such as `-o ProxyJump=bastion`.
+
+**`.agentbox.conf`** in the project, written by `agentbox init`. It is bash, and kept out of
+git through `.git/info/exclude`. Paths are relative to the project unless they start with
+`/` or `~/`.
+
+| Setting | What it does |
+|---|---|
+| `EXTRA_DIRS=()` | more folders to sync, outside the project (a sandbox, a worktree) |
+| `EXCLUDE=()` | rsync patterns never sent or brought back. `node_modules/`, `__pycache__/`, `*.pyc` and `.DS_Store` are always left out. A leading `/` anchors a pattern at the folder |
+| `NO_PULL=()` | patterns sent but never copied back: uploads, caches, local state. `.git` is never copied back |
+| `SQLITE_DBS=()` | SQLite files, sent as consistent snapshots (safe while your app has them open). They go one way: the server's copies are overwritten at each push and never pulled |
+| `ENV_FILES=()` | env files, sent with `ENV_STRIP_KEYS` removed and `ENV_APPEND` added |
+| `ENV_STRIP_KEYS=()` | keys to remove, such as a mail login, a webhook, live payment keys |
+| `ENV_APPEND=""` | lines to add, such as `EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend` |
+| `PYTHON_VENVS=()` | venvs rebuilt on the server from `pip freeze` when their package list changes |
+| `NODE_DIRS=()` | folders whose `node_modules` is installed on the server from the lock file (npm, pnpm or yarn) when it changes |
+| `NODE_MAJOR=22` | the Node.js major version `setup` installs, or `none` |
+| `INSTALL_CHROME=yes` | Google Chrome for headless browsing (x86-64 servers only) |
+| `INSTALL_DOCKER=yes` | Docker, publishing ports on 127.0.0.1 only |
+| `FIREWALL=yes` | ufw, letting in only SSH |
+| `TIMEZONE=""` | the server's time zone; empty uses this computer's |
+| `SYNC_CLAUDE_MEMORY=yes` | Claude's memory for this project travels both ways; the newer copy of each file wins |
+| `CLAUDE_EXTRA=()` | more of `~/.claude` to copy at setup, such as `("skills" "agents")` |
+| `COPY_CLAUDE_HOOKS=no` | copy the hooks in your `~/.claude/settings.json` to the server (their commands' paths must exist there) |
+| `SERVER_NOTES=""` | instructions for Claude on the server about this project, added to its `~/.claude/CLAUDE.md` |
+| `SESSION_NAME=""` | the tmux session's name; default the project folder's name |
+| `BACKUP_DIR=""` | where pulls keep old versions; default `~/.local/state/agentbox/<project>/backups` |
+
+[examples/agentbox.conf](examples/agentbox.conf) is a filled-in example for a Django and
+React project.
+
+## Pulling, conflicts and undo
+
+`agentbox pull` lists what the server changed, created and removed, with nothing copied yet.
+It also lists files it would keep as they are, because you changed them here and the server
+didn't, and any **conflicts**, changed on both sides since the last push or pull.
+
+`agentbox pull --apply` copies the changes:
+- old versions of every file it changes or removes go to the backup folder;
+- the backup folder gets a `rollback.sh` that puts them back and deletes the files the pull
+  added;
+- the pull refuses if there are conflicts;
+- `--apply --force` takes the server's version of conflicting files; yours stay in the backup.
+
+Afterwards it names new migration files and changed dependency files, so you know to run them
+or reinstall.
+
+`agentbox push` refuses while the server holds results you haven't pulled, so a push can't
+overwrite an agent's work. `push --force` overrides that.
+
+What never comes back: `.git` (commits made on the server stay there; only file changes
+travel), databases, env files, venvs, `node_modules`, and anything in `EXCLUDE` or `NO_PULL`.
+
+## Notifications
+
+`setup` turns on two settings in Claude Code on the server: "Push when Claude decides" and
+"Push when actions required". They work while the session has Remote Control on and the Claude
+app on your phone is signed in to the same account. Claude decides when to send a push. The
+instructions `setup` adds to the server's `~/.claude/CLAUDE.md` ask it to push when a long run
+ends, fails or stops at a usage limit, and when it needs a decision. Ask for one in your
+prompt too, for anything you care about.
+
+`setup` also turns on `autoContinueAtUsageLimit`. Claude Code's documentation says not every
+kind of session pauses and resumes at a usage limit, so check on long runs.
+
+## Safety
+
+- The server is yours, and so is what you send it. Agents on it can read your code, the env
+  files you send, and the database snapshots. Strip what they don't need.
+- The firewall lets in only SSH. Docker is set to publish ports on 127.0.0.1, because Docker's
+  own firewall rules would otherwise bypass ufw. Reach a dev server with `agentbox tunnel`.
+- The SSH key is used for this server only. Host keys are accepted on first use.
+- `agentbox stop` asks before stopping a session. Nothing on the server is deleted except what
+  a push replaces.
+- Claude on the server is told not to commit, push or deploy. That is an instruction, not a
+  lock: send only the credentials you are happy for it to have.
+
+## Limits
+
+- One server. Several projects can share it; each has its own session and its own records.
+- Databases are SQLite only. Others (Postgres, MySQL) can run on the server, but agentbox
+  doesn't copy their data.
+- A Python venv on the server uses the same minor version as yours if the server has it, and
+  otherwise the server's `python3`. Editable installs and local-file packages are left out of
+  the rebuild.
+- File names with newlines or control characters aren't handled.
+
+## Testing
+
+`tests/e2e.sh` runs the whole flow against an SSH server in a Docker container: push, edits on
+both sides, conflicts, pull, rollback, sessions and the sudo path. It needs Docker, and doesn't
+touch any real server.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
