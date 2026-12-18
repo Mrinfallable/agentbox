@@ -45,7 +45,9 @@ Remote Control. There is no service to run and no account to make, apart from th
   ssh, git and Python 3. On macOS: `brew install bash rsync`.
 - **A server:** Debian or Ubuntu (Ubuntu 24.04 is tested), reachable by SSH as root or as a
   user with passwordless sudo. 4 CPUs, 8–16 GB of memory and 80 GB of disk suit most projects.
-  Any provider works: Hetzner, DigitalOcean, Vultr, Linode, AWS Lightsail and so on.
+  Any provider works (Hetzner, DigitalOcean, Vultr, AWS EC2 or Lightsail and so on), and so does
+  a machine at home, reached directly or through a Cloudflare tunnel. It never needs a screen:
+  everything runs from the command line on your computer. See [Connecting](#connecting).
 - **A Claude account** that can use Claude Code with Remote Control, and the Claude app on
   your phone, signed in to the same account, for push notifications.
 
@@ -93,6 +95,8 @@ agentbox stop [name]       stop a session (asks first)
 agentbox viz               watch the agents in your browser with agentviz (reconnects; Ctrl-C closes)
 agentbox viz update        install or update agentviz on the server, and restart it
 agentbox viz stop          stop agentviz on the server
+agentbox watch             the same view in this terminal, no browser (agentviz's dashboard; q quits)
+agentbox watch --list      sessions with agents; -s ID picks one, --once prints a snapshot
 agentbox tunnel PORT...    open a dev server running on the server: 5173 -> localhost:15173
 agentbox pull              show what changed on the server; copies nothing
 agentbox pull --apply      copy the changes here, with a backup and rollback.sh
@@ -110,10 +114,10 @@ failing that, the git repository you are in.
 
 | Setting | Default | What it is |
 |---|---|---|
-| `AGENTBOX_HOST` | none | the server's IP address or hostname |
-| `AGENTBOX_USER` | `root` | the user to connect as; it needs passwordless sudo if it isn't root |
-| `AGENTBOX_PORT` | `22` | the SSH port |
-| `AGENTBOX_KEY` | `~/.ssh/agentbox_ed25519` | the SSH key |
+| `AGENTBOX_HOST` | none | the server's address, or a `Host` name from `~/.ssh/config` |
+| `AGENTBOX_USER` | `root` | the user to connect as; it needs passwordless sudo if it isn't root. `""` uses the `User` in `~/.ssh/config` |
+| `AGENTBOX_PORT` | `""` | the SSH port; empty means 22, or the `Port` in `~/.ssh/config` |
+| `AGENTBOX_KEY` | `~/.ssh/agentbox_ed25519` | the SSH key, used if the file exists; otherwise `~/.ssh/config` decides |
 
 Environment variables of the same names override the file. `AGENTBOX_SSH_OPTS`, in the file or
 the environment, adds ssh options, such as `-o ProxyJump=bastion`.
@@ -156,6 +160,51 @@ The `AGENTVIZ_*` settings are about the server, not one project, so they fit bes
 [examples/agentbox.conf](examples/agentbox.conf) is a filled-in example for a Django and
 React project.
 
+## Connecting
+
+agentbox uses plain `ssh` and `rsync`, so anything `ssh` can reach works. For anything beyond
+an address and a key, put a `Host` entry in `~/.ssh/config` and set `AGENTBOX_HOST` to its name.
+
+**A VPS that gives you root** (Hetzner, DigitalOcean and the like): `AGENTBOX_HOST` is its IP
+address. Nothing else to set.
+
+**AWS EC2.** Allow SSH (port 22) from your address in the instance's security group. Ubuntu
+instances log you in as `ubuntu` with the `.pem` key from AWS (or import agentbox's public key
+as the instance's key pair):
+
+```
+Host agents
+  HostName 203.0.113.10
+  User ubuntu
+  IdentityFile ~/.ssh/my-ec2-key.pem
+```
+
+Then `AGENTBOX_HOST="agents"` and `AGENTBOX_USER="ubuntu"`. One catch: your project goes to
+the same path on the server, and `ubuntu` can't reach anything under `/root`. If your project
+lives under `/root`, let agentbox log in as root, once:
+
+```
+ssh agents 'sudo cp ~/.ssh/authorized_keys /root/.ssh/authorized_keys'
+```
+
+and set `AGENTBOX_USER="root"`. (agentbox stops with this advice if it meets the problem.)
+
+**A machine at home behind a Cloudflare tunnel.** With SSH published through the tunnel and
+`cloudflared` installed on your computer:
+
+```
+Host homebox
+  HostName ssh.example.com
+  User root
+  ProxyCommand cloudflared access ssh --hostname %h
+```
+
+Then `AGENTBOX_HOST="homebox"`. Pushes, pulls, `viz` and `watch` all go through the tunnel.
+If the machine does other jobs at home, consider `FIREWALL=no`, because `setup` otherwise
+turns on a firewall that lets in only SSH.
+
+**A jump host:** `ProxyJump bastion` in the `Host` entry, or `AGENTBOX_SSH_OPTS="-J bastion"`.
+
 ## Pulling, conflicts and undo
 
 `agentbox pull` lists what the server changed, created and removed, with nothing copied yet.
@@ -178,7 +227,7 @@ overwrite an agent's work. `push --force` overrides that.
 What never comes back: `.git` (commits made on the server stay there; only file changes
 travel), databases, env files, venvs, `node_modules`, and anything in `EXCLUDE` or `NO_PULL`.
 
-## Watching agents in your browser (agentviz)
+## Watching agents (agentviz)
 
 [agentviz](https://github.com/Mrinfallable/agentviz) is a local web page showing Claude Code's
 agents and workflows live: which are running and in which phase, what each is doing, its
@@ -213,6 +262,11 @@ screen):
   restarts it. `agentbox viz stop` stops it.
 - `agentbox status` says whether it is running.
 - agentviz needs Python 3.12 or later on the server. Ubuntu 24.04 has it.
+
+**In the terminal instead:** `agentbox watch` runs agentviz's terminal dashboard, `workflows`,
+on the server and shows it here over SSH: the same runs, phases and agents, with no browser
+and no tunnel. Arrow keys pick an agent, Enter zooms in, `q` quits. If the connection drops,
+it reconnects. `agentbox watch --once` prints a plain snapshot instead.
 
 `agentbox tunnel` uses the same reconnecting tunnel for any other port, such as a dev server.
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of agentbox against a throwaway SSH server in a Docker container.
 # Needs Docker. Touches nothing outside a temporary folder, the container and, for the sudo
-# test, one folder under /srv on this computer (made and removed here; needs root locally).
+# tests, one folder under /srv and one under /root on this computer (made and removed here;
+# needs root locally).
 #
 #   tests/e2e.sh        E2E_PORT=2299 for another local port; E2E_SHOW=1 to print a pull's output
 set -euo pipefail
@@ -10,6 +11,7 @@ PORT="${E2E_PORT:-2222}"
 NAME="agentbox-e2e-$$"
 W="$(mktemp -d)"
 SRV="/srv/agentbox-e2e-$$"
+ROOTP="/root/agentbox-e2e-$$"
 VIZ=""
 cleanup() {
   cd /
@@ -17,6 +19,7 @@ cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   rm -rf -- "$W"
   [ -d "$SRV" ] && rm -rf -- "$SRV"
+  [ -d "$ROOTP" ] && rm -rf -- "$ROOTP"
   return 0
 }
 trap cleanup EXIT
@@ -172,7 +175,7 @@ check "round 2 keeps the local edit"    grep -q 'local again' a.txt
 ab push >/dev/null
 check "push works again"           on "grep -q 'local again' $P/a.txt"
 
-echo "== agentviz: agentbox viz"
+echo "== agentviz: agentbox viz and agentbox watch"
 VIZ_SRC="${E2E_AGENTVIZ:-$(dirname "$(dirname "$AB")")/agentviz}"
 if [ -f "$VIZ_SRC/server.py" ] && [ -f "$VIZ_SRC/workflows" ] && [ -f "$VIZ_SRC/install.sh" ]; then
   VPORT="${E2E_VIZ_PORT:-27788}"
@@ -202,14 +205,27 @@ if [ -f "$VIZ_SRC/server.py" ] && [ -f "$VIZ_SRC/workflows" ] && [ -f "$VIZ_SRC/
   fi
   ab viz stop >/dev/null
   check "viz stop stops it"          on "! python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7788/api/sessions', timeout=2)\" 2>/dev/null"
+  ab watch --once > "$W/watch.out" 2>&1 || true
+  check "watch runs the dashboard on the server" grep -q "No agent transcripts under ~/.claude/projects yet" "$W/watch.out"
+  check "watch --list works"         ab watch --list
 else
   echo "  (skipped: set E2E_AGENTVIZ to an agentviz clone to test agentbox viz)"
 fi
+
+echo "== a Host entry in ~/.ssh/config decides what agentbox doesn't set"
+printf 'Host e2ebox\n  HostName 127.0.0.1\n  Port %s\n  User root\n  IdentityFile %s\n  UserKnownHostsFile %s\n  LogLevel ERROR\n' \
+  "$PORT" "$W/key" "$W/known_hosts" > "$W/ssh_config"
+check "host alias, user, port and key from the config" \
+  env AGENTBOX_HOST=e2ebox AGENTBOX_USER= AGENTBOX_PORT= AGENTBOX_KEY=/nonexistent AGENTBOX_SSH_OPTS="-F $W/ssh_config" \
+  "$AB" -C "$P" ssh true
 
 echo "== a non-root user, through sudo"
 mkdir -p "$SRV" && echo hi > "$SRV/file.txt"
 AGENTBOX_USER=agent "$AB" -C "$SRV" push >/dev/null
 check "folder made through sudo, owned by the user" on "[ \$(stat -c %U $SRV/file.txt) = agent ]"
+mkdir -p "$ROOTP" && echo hi > "$ROOTP/file.txt"
+AGENTBOX_USER=agent "$AB" -C "$ROOTP" push > "$W/rootp.out" 2>&1 || true
+check "a project under /root: a clear stop, not a failed copy" grep -q "cannot use $ROOTP" "$W/rootp.out"
 
 echo
 echo "All checks passed."

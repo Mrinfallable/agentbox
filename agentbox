@@ -50,7 +50,7 @@ KEY_NAME="$(printf '%s' "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')"
 # Defaults, then ~/.config/agentbox/config (the server), then <project>/.agentbox.conf (what
 # travels), then AGENTBOX_HOST / _USER / _PORT / _KEY from the environment.
 for _v in HOST USER PORT KEY; do eval "_env_$_v=\${AGENTBOX_$_v-__unset__}"; done
-AGENTBOX_HOST=""; AGENTBOX_USER="root"; AGENTBOX_PORT=22; AGENTBOX_KEY="$HOME/.ssh/agentbox_ed25519"
+AGENTBOX_HOST=""; AGENTBOX_USER="root"; AGENTBOX_PORT=""; AGENTBOX_KEY="$HOME/.ssh/agentbox_ed25519"
 EXTRA_DIRS=(); EXCLUDE=(); NO_PULL=(); SQLITE_DBS=(); ENV_FILES=(); ENV_STRIP_KEYS=(); ENV_APPEND=""
 PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUDE_MEMORY=yes
 NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
@@ -74,12 +74,15 @@ UNITS=("$ROOT"); for _d in "${EXTRA_DIRS[@]}"; do UNITS+=("$(abspath "${_d%/}")"
 unit_id() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/_/g'; }
 
 # ---------------------------------------------------------------- the connection -------
-SSH_OPTS=(-p "$AGENTBOX_PORT" -i "$AGENTBOX_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
-          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20)
+# Only what is set is passed, so a Host entry in ~/.ssh/config (a Cloudflare tunnel's
+# ProxyCommand, an EC2 .pem, a jump host) decides the rest.
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20)
+[ -n "$AGENTBOX_PORT" ] && SSH_OPTS+=(-p "$AGENTBOX_PORT")
+[ -f "$AGENTBOX_KEY" ] && SSH_OPTS+=(-i "$AGENTBOX_KEY" -o IdentitiesOnly=yes)
 if [ -n "${AGENTBOX_SSH_OPTS:-}" ]; then read -ra _x <<< "$AGENTBOX_SSH_OPTS"; SSH_OPTS+=("${_x[@]}"); fi
 RSH="ssh"; for _o in "${SSH_OPTS[@]}"; do RSH+=" '$_o'"; done     # rsync -e splits on spaces, honours quotes
 need_host() { [ -n "$AGENTBOX_HOST" ] || die "no server set: put its address in AGENTBOX_HOST in $GLOBAL_CONF (agentbox init writes the file)."; }
-DEST() { echo "$AGENTBOX_USER@$AGENTBOX_HOST"; }
+DEST() { if [ -n "$AGENTBOX_USER" ]; then echo "$AGENTBOX_USER@$AGENTBOX_HOST"; else echo "$AGENTBOX_HOST"; fi; }
 r()  { need_host; ssh "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
 rt() { need_host; ssh -t "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
 RPATH='export PATH="$HOME/.local/bin:$PATH";'
@@ -97,7 +100,15 @@ check_rsync() {   # GNU rsync 3+; macOS's own rsync is 2.6.9 or openrsync
 }
 RS=(-rlptD -s)   # archive without owners (the two machines' users differ); -s keeps odd names whole
 remote_mkdirs() {  # make folders on the server, through sudo where the user can't
-  local cmd='for d in "$@"; do [ -d "$d" ] && continue; mkdir -p "$d" 2>/dev/null || { sudo -n mkdir -p "$d" && sudo -n chown "$(id -u):$(id -g)" "$d"; } || { echo "cannot create $d on the server" >&2; exit 1; }; done'
+  local cmd='for d in "$@"; do
+    [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || { sudo -n mkdir -p "$d" && sudo -n chown "$(id -u):$(id -g)" "$d"; } \
+      || { echo "cannot create $d on the server" >&2; exit 1; }
+    if ! { [ -w "$d" ] && ( cd "$d" ); } 2>/dev/null; then
+      echo "the server user $(id -un) cannot use $d: a folder above it is private (/root is, to everyone but root)." >&2
+      echo "Connect as root instead (see \"Connecting\" in the agentbox README), or keep the project somewhere else." >&2
+      exit 1
+    fi
+  done'
   r "bash -c $(q "$cmd") mkdirs $(qa "$@")"
 }
 
@@ -139,10 +150,10 @@ cmd_init() {
     mkdir -p "$(dirname "$GLOBAL_CONF")"
     cat > "$GLOBAL_CONF" <<EOF
 # agentbox: your server, shared by every project. See the agentbox README.
-AGENTBOX_HOST=""                       # the server's IP address or hostname
-AGENTBOX_USER="root"                   # or the sudo user your provider gives you (e.g. ubuntu)
-AGENTBOX_PORT=22
-AGENTBOX_KEY="$AGENTBOX_KEY"
+AGENTBOX_HOST=""                       # the server's address, or a Host name from ~/.ssh/config
+AGENTBOX_USER="root"                   # or the sudo user your provider gives you (e.g. ubuntu); "" = ~/.ssh/config's
+AGENTBOX_PORT=""                       # "" = 22, or what ~/.ssh/config says
+AGENTBOX_KEY="$AGENTBOX_KEY"           # used if the file exists; otherwise ~/.ssh/config's IdentityFile
 
 # agentviz, the browser view of your agents (agentbox viz). Installed on the server by setup.
 INSTALL_AGENTVIZ=yes
@@ -182,9 +193,11 @@ cmd_setup() {
     tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
     [ -n "$tz" ] || tz="$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p')"
   fi
+  local port="$AGENTBOX_PORT"
+  [ -n "$port" ] || port="$(ssh -G "${SSH_OPTS[@]}" "$(DEST)" 2>/dev/null | awk '$1 == "port" {print $2; exit}')"
   r 'mkdir -p "$HOME/.agentbox"'
   retry rsync -z -e "$RSH" "$LIB/server-setup.sh" "$(DEST):.agentbox/server-setup.sh"
-  r "NODE_MAJOR=$(q "$NODE_MAJOR") INSTALL_CHROME=$(q "$INSTALL_CHROME") INSTALL_DOCKER=$(q "$INSTALL_DOCKER") FIREWALL=$(q "$FIREWALL") SSH_PORT=$(q "$AGENTBOX_PORT") TIMEZONE=$(q "$tz") bash .agentbox/server-setup.sh"
+  r "NODE_MAJOR=$(q "$NODE_MAJOR") INSTALL_CHROME=$(q "$INSTALL_CHROME") INSTALL_DOCKER=$(q "$INSTALL_DOCKER") FIREWALL=$(q "$FIREWALL") SSH_PORT=$(q "${port:-22}") TIMEZONE=$(q "$tz") bash .agentbox/server-setup.sh"
   claude_config
   [ "$INSTALL_AGENTVIZ" = yes ] && viz_install
   echo
@@ -540,6 +553,21 @@ viz_running() {  # viz_ensure, installing agentviz first if it's missing
   esac
 }
 
+cmd_watch() {  # agentviz's terminal dashboard, run on the server, in this terminal
+  need_host
+  local tflag=() rc
+  [ -t 0 ] && [ -t 1 ] && tflag=(-t)
+  if ! r 'export PATH="$HOME/.local/bin:$PATH"; command -v workflows >/dev/null'; then viz_install; fi
+  while :; do
+    rc=0
+    ssh "${tflag[@]}" "${SSH_OPTS[@]}" "$(DEST)" "export PATH=\"\$HOME/.local/bin:\$PATH\" LANG=C.UTF-8; workflows $(qa "$@")" || rc=$?
+    # 255 is ssh's own failure (a dropped connection); anything else is the dashboard's exit.
+    [ "$rc" = 255 ] && [ "${#tflag[@]}" -gt 0 ] || return "$rc"
+    echo "   the connection dropped; reconnecting in 5 s (Ctrl-C stops)" >&2
+    sleep 5
+  done
+}
+
 cmd_viz() {
   local action=open browser=yes a
   for a in "$@"; do
@@ -660,6 +688,7 @@ case "${1:-help}" in
   stop)    shift; cmd_stop "$@" ;;
   tunnel)  shift; cmd_tunnel "$@" ;;
   viz)     shift; cmd_viz "$@" ;;
+  watch)   shift; cmd_watch "$@" ;;
   pull)    shift; cmd_pull "$@" ;;
   ssh)     shift; rt "$@" ;;
   update)  shift; cmd_update "$@" ;;
