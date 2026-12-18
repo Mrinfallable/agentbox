@@ -190,10 +190,22 @@ agentbox viz
 ```
 
 This makes sure agentviz is installed and running on the server (in a tmux session called
-`agentviz`), opens a tunnel from `localhost:17788` to it, and opens that address in your
-browser. If your connection drops, the tunnel reconnects by itself; the page picks up where
-it was. Ctrl-C closes the tunnel and leaves agentviz running on the server, so the next
+`agentviz`), opens a tunnel from `localhost:17788` to it, and opens that address in a browser.
+If your connection drops, the tunnel reconnects by itself; the page picks up where it was.
+Ctrl-C closes the tunnel and leaves agentviz running on the server, so the next
 `agentbox viz` is instant.
+
+The page opens on the screen of whoever runs `agentbox viz`, never on the server (it has no
+screen):
+- `$BROWSER`, if it is set. VS Code sets it in its terminals, Remote-SSH ones included, so the
+  page opens on the computer running VS Code.
+- macOS: the default browser. WSL: the Windows browser.
+- Linux: the default browser of the desktop's user, also when agentbox runs as root (under
+  sudo, or a root terminal on someone's desktop), so it opens in their own browser and profile.
+- No screen at all, such as an SSH login to a headless machine: it prints the `ssh -L` command
+  to run on the computer in front of you, then the page is at the same address there.
+
+`--no-browser` only prints the address.
 
 - agentviz listens only on the server's loopback address, and the firewall lets in only SSH,
   so the tunnel is the only way to reach it. Transcripts hold your code; it stays that way.

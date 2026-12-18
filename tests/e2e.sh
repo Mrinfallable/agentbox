@@ -26,6 +26,16 @@ check() { local what="$1"; shift; if "$@"; then ok "$what"; else fail "$what"; f
 on()   { docker exec "$NAME" bash -c "$1"; }          # run on the server as root
 as_agent() { docker exec -u agent "$NAME" bash -c "$1"; }
 
+echo "== where agentbox viz opens the page (dry runs, no server needed)"
+U=http://localhost:17788/
+opens() { AGENTBOX_OPEN_DRYRUN=1 "$AB" -C / _open "$U" 2>&1; }
+check "\$BROWSER wins (VS Code sets it, Remote-SSH too)" \
+  bash -c "BROWSER=/opt/helper/browser.sh; export BROWSER; $(declare -f opens); AB='$AB' U='$U'; opens | grep -q 'would run: /opt/helper/browser.sh http://localhost:17788/'"
+check "no screen over SSH: prints the ssh -L to run" \
+  bash -c "unset BROWSER DISPLAY WAYLAND_DISPLAY; export SSH_CONNECTION='203.0.113.7 50122 198.51.100.4 2200'; $(declare -f opens); AB='$AB' U='$U'; opens | grep -q 'ssh -N -L 17788:127.0.0.1:17788 -p 2200 .*@198.51.100.4'"
+check "no screen at all: prints the address" \
+  bash -c "unset BROWSER DISPLAY WAYLAND_DISPLAY SSH_CONNECTION; $(declare -f opens); AB='$AB' U='$U'; [ \"\$(uname -s)\" = Darwin ] || opens | grep -q 'open http://localhost:17788/ yourself'"
+
 echo "== server container"
 docker build -q -t agentbox-e2e-sshd - >/dev/null <<'EOF'
 FROM ubuntu:24.04

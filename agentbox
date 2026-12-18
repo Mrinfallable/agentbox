@@ -388,11 +388,59 @@ cmd_stop() {
 
 local_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-open_browser() {  # best effort; the address is always printed too
-  if [ "$(uname -s)" = Darwin ]; then open "$1" >/dev/null 2>&1 || true
-  elif command -v wslview >/dev/null; then wslview "$1" >/dev/null 2>&1 || true
-  elif [ "$(id -u)" != 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null; then
-    xdg-open "$1" >/dev/null 2>&1 &
+detach() {  # run a program apart from this one, so Ctrl-C here doesn't close it
+  if [ -n "${AGENTBOX_OPEN_DRYRUN:-}" ]; then printf 'would run:'; printf ' %q' "$@"; echo; return 0; fi
+  if command -v setsid >/dev/null; then setsid "$@" >/dev/null 2>&1 < /dev/null &
+  else nohup "$@" >/dev/null 2>&1 < /dev/null & fi
+}
+
+# The user whose desktop this is. Root opens pages in that user's own browser: under sudo,
+# the user who ran sudo; otherwise whoever is logged in at the screen.
+desktop_user() {
+  local me; me="$(id -un)"
+  [ "$(id -u)" = 0 ] || { echo "$me"; return; }
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then echo "$SUDO_USER"; return; fi
+  if command -v loginctl >/dev/null; then
+    local u; u="$(loginctl list-sessions --no-legend 2>/dev/null \
+      | awk '$4 == "seat0" && $3 !~ /^(gdm|gdm-greeter|lightdm|sddm)$/ {print $3; exit}')"
+    [ -n "$u" ] && { echo "$u"; return; }
+  fi
+  echo "$me"
+}
+
+# Open an address in a browser on the screen of whoever runs agentbox. Fails if there is none.
+open_url() {
+  local url="$1" b parts u uid rt
+  if [ -n "${BROWSER:-}" ]; then          # the convention; VS Code (local or Remote) sets it
+    b="${BROWSER%%:*}"
+    if command -v "$b" >/dev/null; then detach "$b" "$url"
+    else read -ra parts <<< "$b"; detach "${parts[@]}" "$url"; fi
+    return 0
+  fi
+  if [ "$(uname -s)" = Darwin ]; then detach open "$url"; return 0; fi
+  if grep -qi microsoft /proc/version 2>/dev/null; then                    # WSL: the Windows browser
+    if command -v wslview >/dev/null; then detach wslview "$url"; return 0; fi
+    if command -v cmd.exe >/dev/null; then detach cmd.exe /c start "" "$url"; return 0; fi
+  fi
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null || return 1
+  u="$(desktop_user)"
+  if [ "$u" = "$(id -un)" ]; then detach xdg-open "$url"; return 0; fi
+  uid="$(id -u "$u" 2>/dev/null)" || return 1
+  rt="/run/user/$uid"
+  detach sudo -H -u "$u" env DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+    XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" xdg-open "$url"
+}
+
+# When there's no screen here, say how to reach the page from the computer in front of you.
+open_elsewhere_hint() {
+  local url="$1" lport="$2" sip sport
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    read -r _ _ sip sport <<< "$SSH_CONNECTION"
+    echo "This computer has no screen to open it on. On the computer in front of you, run:"
+    echo "  ssh -N -L $lport:127.0.0.1:$lport -p $sport $(id -un)@$sip"
+    echo "then open http://localhost:$lport there."
+  else
+    echo "No browser to open here: open $url yourself."
   fi
 }
 
@@ -410,7 +458,9 @@ forward() {
     if [ "$first" = 1 ]; then
       first=0
       for i in $(seq 1 60); do local_port_open "$lport" && break; kill -0 "$BG_PID" 2>/dev/null || break; sleep 0.25; done
-      if local_port_open "$lport"; then [ -n "$url" ] && open_browser "$url"; fi
+      if local_port_open "$lport" && [ -n "$url" ]; then
+        open_url "$url" || open_elsewhere_hint "$url" "$lport"
+      fi
     fi
     wait "$BG_PID" || true
     BG_PID=""
@@ -613,6 +663,7 @@ case "${1:-help}" in
   pull)    shift; cmd_pull "$@" ;;
   ssh)     shift; rt "$@" ;;
   update)  shift; cmd_update "$@" ;;
+  _open)   shift; open_url "$1" || open_elsewhere_hint "$1" "${2:-$AGENTVIZ_LOCAL_PORT}" ;;   # for tests
   version|--version) echo "$VERSION" ;;
   help|-h|--help) cmd_help ;;
   *) die "unknown command '$1' (try: agentbox help)" ;;
