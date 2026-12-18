@@ -1,14 +1,16 @@
 # agentbox
 
 Run Claude Code on a server you rent, so long agent runs keep going when your own connection
-drops. Watch them from [claude.ai/code](https://claude.ai/code) or the Claude app, get a push
-notification on your phone when they finish, and copy the results back to your computer with
-a backup and a one-command undo.
+drops. Watch them from [claude.ai/code](https://claude.ai/code) or the Claude app, see every
+agent and workflow live in your browser with [agentviz](https://github.com/Mrinfallable/agentviz),
+get a push notification on your phone when they finish, and copy the results back to your
+computer with a backup and a one-command undo.
 
 ```
 agentbox push      # send your project to the server
 agentbox start     # start Claude there, with Remote Control on
                    # ...give it the task from your phone or browser, close the laptop...
+agentbox viz       # watch its agents and workflows in your browser
 agentbox pull      # see what changed on the server
 agentbox pull --apply
 ```
@@ -24,6 +26,9 @@ Remote Control. There is no service to run and no account to make, apart from th
 - **Claude runs in tmux** with `claude --remote-control`. Closing your laptop, or losing Wi-Fi,
   doesn't touch it. The session shows up in claude.ai/code and in the Claude app, where you
   can read it and type to it.
+- **agentviz shows the agents.** `agentbox viz` runs agentviz on the server, next to the
+  transcripts Claude writes, and opens it in your browser through an SSH tunnel that
+  reconnects by itself when your connection drops.
 - **Notifications** use Claude Code's push notifications. `agentbox setup` turns them on, and
   adds standing instructions on the server telling Claude to notify you when a long run ends,
   fails, stops at a usage limit, or needs a decision.
@@ -65,12 +70,13 @@ Or from a clone: `git clone https://github.com/Mrinfallable/agentbox.git && cd a
 4. Read `.agentbox.conf`. `init` filled it in from what your project holds: databases, env
    files, venvs and Node.js projects. Check what it strips from env files, and add any
    folders and patterns it can't guess.
-5. `agentbox setup`. It installs Node.js, Chrome, Docker, a firewall, swap and Claude Code,
-   and sets Claude up for notifications. This takes a few minutes, once per server.
+5. `agentbox setup`. It installs Node.js, Chrome, Docker, a firewall, swap, Claude Code and
+   agentviz, and sets Claude up for notifications. This takes a few minutes, once per server.
 6. `agentbox push`. The first push sends everything; later pushes send only changes.
 7. `agentbox login`. Claude opens on the server: type `/login`, open the link on your
    computer, sign in, paste the code back, then `/exit`. Once per server.
 8. `agentbox start`. Open claude.ai/code or the Claude app, pick the session, and give it work.
+   `agentbox viz` shows its agents and workflows in your browser.
 
 ## Commands
 
@@ -84,6 +90,9 @@ agentbox start [name]      start Claude with Remote Control in a tmux session on
 agentbox status            server load, running sessions and their last lines, unpulled results
 agentbox attach [name]     the session's terminal (Ctrl-b then d leaves it running)
 agentbox stop [name]       stop a session (asks first)
+agentbox viz               watch the agents in your browser with agentviz (reconnects; Ctrl-C closes)
+agentbox viz update        install or update agentviz on the server, and restart it
+agentbox viz stop          stop agentviz on the server
 agentbox tunnel PORT...    open a dev server running on the server: 5173 -> localhost:15173
 agentbox pull              show what changed on the server; copies nothing
 agentbox pull --apply      copy the changes here, with a backup and rollback.sh
@@ -133,8 +142,16 @@ git through `.git/info/exclude`. Paths are relative to the project unless they s
 | `CLAUDE_EXTRA=()` | more of `~/.claude` to copy at setup, such as `("skills" "agents")` |
 | `COPY_CLAUDE_HOOKS=no` | copy the hooks in your `~/.claude/settings.json` to the server (their commands' paths must exist there) |
 | `SERVER_NOTES=""` | instructions for Claude on the server about this project, added to its `~/.claude/CLAUDE.md` |
+| `INSTALL_AGENTVIZ=yes` | `setup` installs agentviz on the server (`agentbox viz` also installs it when it's missing) |
+| `AGENTVIZ_SOURCE=""` | a local agentviz clone to send to the server instead of cloning `AGENTVIZ_REPO`; use it if you change agentviz |
+| `AGENTVIZ_REPO` | where the server clones agentviz from; default `https://github.com/Mrinfallable/agentviz.git` |
+| `AGENTVIZ_PORT=7788` | the port agentviz uses on the server (loopback only) |
+| `AGENTVIZ_LOCAL_PORT=17788` | the port `agentbox viz` opens on your computer |
 | `SESSION_NAME=""` | the tmux session's name; default the project folder's name |
 | `BACKUP_DIR=""` | where pulls keep old versions; default `~/.local/state/agentbox/<project>/backups` |
+
+The `AGENTVIZ_*` settings are about the server, not one project, so they fit best in
+`~/.config/agentbox/config`; `agentbox init` puts them there.
 
 [examples/agentbox.conf](examples/agentbox.conf) is a filled-in example for a Django and
 React project.
@@ -161,6 +178,32 @@ overwrite an agent's work. `push --force` overrides that.
 What never comes back: `.git` (commits made on the server stay there; only file changes
 travel), databases, env files, venvs, `node_modules`, and anything in `EXCLUDE` or `NO_PULL`.
 
+## Watching agents in your browser (agentviz)
+
+[agentviz](https://github.com/Mrinfallable/agentviz) is a local web page showing Claude Code's
+agents and workflows live: which are running and in which phase, what each is doing, its
+tokens, and how a workflow's phases flowed. It reads the transcripts Claude writes, so it has
+to run where Claude runs: on the server.
+
+```
+agentbox viz
+```
+
+This makes sure agentviz is installed and running on the server (in a tmux session called
+`agentviz`), opens a tunnel from `localhost:17788` to it, and opens that address in your
+browser. If your connection drops, the tunnel reconnects by itself; the page picks up where
+it was. Ctrl-C closes the tunnel and leaves agentviz running on the server, so the next
+`agentbox viz` is instant.
+
+- agentviz listens only on the server's loopback address, and the firewall lets in only SSH,
+  so the tunnel is the only way to reach it. Transcripts hold your code; it stays that way.
+- `agentbox viz update` sends a newer agentviz (from `AGENTVIZ_SOURCE`, or a fresh clone) and
+  restarts it. `agentbox viz stop` stops it.
+- `agentbox status` says whether it is running.
+- agentviz needs Python 3.12 or later on the server. Ubuntu 24.04 has it.
+
+`agentbox tunnel` uses the same reconnecting tunnel for any other port, such as a dev server.
+
 ## Notifications
 
 `setup` turns on two settings in Claude Code on the server: "Push when Claude decides" and
@@ -178,7 +221,8 @@ kind of session pauses and resumes at a usage limit, so check on long runs.
 - The server is yours, and so is what you send it. Agents on it can read your code, the env
   files you send, and the database snapshots. Strip what they don't need.
 - The firewall lets in only SSH. Docker is set to publish ports on 127.0.0.1, because Docker's
-  own firewall rules would otherwise bypass ufw. Reach a dev server with `agentbox tunnel`.
+  own firewall rules would otherwise bypass ufw. Reach a dev server with `agentbox tunnel`, and
+  agentviz with `agentbox viz`.
 - The SSH key is used for this server only. Host keys are accepted on first use.
 - `agentbox stop` asks before stopping a session. Nothing on the server is deleted except what
   a push replaces.
@@ -198,8 +242,9 @@ kind of session pauses and resumes at a usage limit, so check on long runs.
 ## Testing
 
 `tests/e2e.sh` runs the whole flow against an SSH server in a Docker container: push, edits on
-both sides, conflicts, pull, rollback, sessions and the sudo path. It needs Docker, and doesn't
-touch any real server.
+both sides, conflicts, pull, rollback, sessions, agentviz (with a dropped connection and a real
+Ctrl-C) and the sudo path. It needs Docker, and doesn't touch any real server. The agentviz
+part needs an agentviz clone next to this one, or `E2E_AGENTVIZ=/path/to/agentviz`.
 
 ## License
 

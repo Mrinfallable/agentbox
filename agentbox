@@ -21,7 +21,9 @@ die()  { echo "agentbox: $*" >&2; exit 1; }
 note() { echo "== $*"; }
 q()    { printf "'%s'" "${1//\'/\'\\\'\'}"; }          # quote one word for the remote shell
 qa()   { local w; for w in "$@"; do q "$w"; printf ' '; done; }
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+TMPD="$(mktemp -d)"; BG_PID=""
+cleanup() { [ -n "$BG_PID" ] && kill "$BG_PID" 2>/dev/null; rm -rf "$TMPD"; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 # ---------------------------------------------------------------- the project ----------
 PROJECT_ARG=""
@@ -53,6 +55,8 @@ EXTRA_DIRS=(); EXCLUDE=(); NO_PULL=(); SQLITE_DBS=(); ENV_FILES=(); ENV_STRIP_KE
 PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUDE_MEMORY=yes
 NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
 SESSION_NAME=""; BACKUP_DIR=""; SERVER_NOTES=""
+INSTALL_AGENTVIZ=yes; AGENTVIZ_SOURCE=""; AGENTVIZ_REPO="https://github.com/Mrinfallable/agentviz.git"
+AGENTVIZ_PORT=7788; AGENTVIZ_LOCAL_PORT=17788
 GLOBAL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox/config"
 PROJECT_CONF="$ROOT/.agentbox.conf"
 # shellcheck disable=SC1090
@@ -139,6 +143,11 @@ AGENTBOX_HOST=""                       # the server's IP address or hostname
 AGENTBOX_USER="root"                   # or the sudo user your provider gives you (e.g. ubuntu)
 AGENTBOX_PORT=22
 AGENTBOX_KEY="$AGENTBOX_KEY"
+
+# agentviz, the browser view of your agents (agentbox viz). Installed on the server by setup.
+INSTALL_AGENTVIZ=yes
+AGENTVIZ_SOURCE=""                     # a local agentviz clone to send, instead of cloning from GitHub
+AGENTVIZ_LOCAL_PORT=17788              # open it here at http://localhost:17788
 EOF
     echo "   wrote $GLOBAL_CONF: put the server's address in it"
   fi
@@ -177,6 +186,7 @@ cmd_setup() {
   retry rsync -z -e "$RSH" "$LIB/server-setup.sh" "$(DEST):.agentbox/server-setup.sh"
   r "NODE_MAJOR=$(q "$NODE_MAJOR") INSTALL_CHROME=$(q "$INSTALL_CHROME") INSTALL_DOCKER=$(q "$INSTALL_DOCKER") FIREWALL=$(q "$FIREWALL") SSH_PORT=$(q "$AGENTBOX_PORT") TIMEZONE=$(q "$tz") bash .agentbox/server-setup.sh"
   claude_config
+  [ "$INSTALL_AGENTVIZ" = yes ] && viz_install
   echo
   echo "Server ready. Next: agentbox push, then agentbox login (once)."
 }
@@ -345,7 +355,8 @@ cmd_start() {
   r "tmux new-session -d -s $(q "$SESSION_NAME") -c $(q "$ROOT") -x 200 -y 50 $(q "$inner") && date '+%Y-%m-%d %H:%M' > .agentbox/unpulled-$KEY_NAME"
   echo "Started '$SESSION_NAME' on the server. In a few seconds:"
   echo "  - open claude.ai/code or the Claude app, pick the session and give it the task; or"
-  echo "  - 'agentbox attach' for the terminal itself (Ctrl-b then d leaves it running)."
+  echo "  - 'agentbox attach' for the terminal itself (Ctrl-b then d leaves it running);"
+  echo "  - 'agentbox viz' to watch its agents and workflows in your browser."
   sleep 8
   r "tmux capture-pane -p -t $(q "$SESSION_NAME") | grep -v '^[[:space:]]*\$' | tail -12" || true
 }
@@ -353,7 +364,10 @@ cmd_start() {
 cmd_attach() { [ $# -eq 0 ] || SESSION_NAME="$1"; rt "tmux attach -t $(q "$SESSION_NAME")"; }
 
 cmd_status() {
-  r "KEY=$(q "$KEY_NAME") bash -s" <<'REMOTE'
+  r "KEY=$(q "$KEY_NAME") PORT=$(q "$AGENTVIZ_PORT") bash -s" <<'REMOTE'
+if python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; then
+  echo "agentviz: running (agentbox viz opens it)"
+fi
 echo "Server time $(date '+%Y-%m-%d %H:%M %Z') · load $(cut -d' ' -f1-3 /proc/loadavg) · memory free $(free -h | awk '/Mem:/{print $7}') · disk free $(df -h "$HOME" | awk 'NR==2{print $4}')"
 [ -f "$HOME/.agentbox/unpulled-$KEY" ] && echo "This project has results waiting to be pulled (session started $(cat "$HOME/.agentbox/unpulled-$KEY"))."
 if ! tmux ls >/dev/null 2>&1; then echo "No sessions running."; exit 0; fi
@@ -372,21 +386,140 @@ cmd_stop() {
   r "tmux kill-session -t $(q "$SESSION_NAME")" && echo "Stopped. Its results are still on the server: agentbox pull."
 }
 
+local_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+open_browser() {  # best effort; the address is always printed too
+  if [ "$(uname -s)" = Darwin ]; then open "$1" >/dev/null 2>&1 || true
+  elif command -v wslview >/dev/null; then wslview "$1" >/dev/null 2>&1 || true
+  elif [ "$(id -u)" != 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null; then
+    xdg-open "$1" >/dev/null 2>&1 &
+  fi
+}
+
+# Forward ports through ssh until Ctrl-C, reconnecting whenever the connection drops.
+# $1: an address to open in the browser once the tunnel is up ("" for none); $2: the first
+# local port; then the -L specs.
+forward() {
+  local url="$1" lport="$2" first=1 i spec args=(); shift 2
+  for spec in "$@"; do args+=(-L "$spec"); done
+  need_host
+  echo "Ctrl-C closes the tunnel. If the connection drops, it reconnects by itself."
+  while :; do
+    ssh -nN -o ExitOnForwardFailure=yes "${SSH_OPTS[@]}" "${args[@]}" "$(DEST)" &
+    BG_PID=$!
+    if [ "$first" = 1 ]; then
+      first=0
+      for i in $(seq 1 60); do local_port_open "$lport" && break; kill -0 "$BG_PID" 2>/dev/null || break; sleep 0.25; done
+      if local_port_open "$lport"; then [ -n "$url" ] && open_browser "$url"; fi
+    fi
+    wait "$BG_PID" || true
+    BG_PID=""
+    echo "   the tunnel closed; reconnecting in 5 s (Ctrl-C stops)" >&2
+    sleep 5
+  done
+}
+
 cmd_tunnel() {
   need_host
   [ $# -gt 0 ] || die "which port? e.g. agentbox tunnel 5173  (or 8080:5173 to choose the local port)"
-  local args=() urls=() p l rp
+  local specs=() urls=() p l rp first_l=""
   for p in "$@"; do
     case "$p" in
       *:*) l="${p%%:*}"; rp="${p#*:}" ;;
       *) rp="$p"; l=$((p + 10000)); [ "$l" -le 65535 ] || l="$p" ;;
     esac
     [[ "$l$rp" =~ ^[0-9]+$ ]] || die "not a port: $p"
-    args+=(-L "127.0.0.1:$l:127.0.0.1:$rp"); urls+=("http://localhost:$l (server port $rp)")
+    local_port_open "$l" && die "port $l is already in use here; choose another, e.g. agentbox tunnel 18080:$rp"
+    specs+=("127.0.0.1:$l:127.0.0.1:$rp"); urls+=("http://localhost:$l (server port $rp)")
+    [ -n "$first_l" ] || first_l="$l"
   done
   printf 'Open %s\n' "${urls[@]}"
-  echo "Ctrl-C closes the tunnel."
-  ssh -N "${SSH_OPTS[@]}" "${args[@]}" "$(DEST)"
+  forward "" "$first_l" "${specs[@]}"
+}
+
+# ---------------------------------------------------------------- agentviz -------------
+viz_install() {
+  note "agentviz on the server (the browser view of your agents)"
+  local d='"$HOME/.local/share/agentviz"' src
+  if [ -n "$AGENTVIZ_SOURCE" ]; then
+    src="$(abspath "${AGENTVIZ_SOURCE%/}")"
+    [ -f "$src/server.py" ] && [ -f "$src/workflows" ] && [ -f "$src/install.sh" ] \
+      || die "AGENTVIZ_SOURCE ($src) isn't an agentviz clone with server.py, workflows and install.sh."
+    echo "   sending $src"
+    r "rm -rf $d/.git; mkdir -p $d"
+    retry rsync "${RS[@]}" -z --delete -e "$RSH" --exclude=.git/ --exclude=__pycache__/ \
+      --exclude=static/fixture/ "$src/" "$(DEST):.local/share/agentviz/"
+  else
+    echo "   from $AGENTVIZ_REPO"
+    r "command -v git >/dev/null || { echo 'git is missing on the server: run agentbox setup' >&2; exit 1; }
+       if [ -d $d/.git ] && git -C $d pull -q --ff-only 2>/dev/null; then :; else
+         rm -rf $d && git clone -q --depth 1 $(q "$AGENTVIZ_REPO") $d; fi"
+  fi
+  r "bash $d/install.sh >/dev/null && echo \"   installed: \$(ls $d/server.py)\""
+}
+
+# Make sure agentviz answers on the server; start it in a tmux session if not.
+# Prints one word: running, started, missing, busy or failed (then the log).
+viz_ensure() {
+  r "PORT=$(q "$AGENTVIZ_PORT") bash -s" <<'REMOTE'
+export PATH="$HOME/.local/bin:$PATH"
+answers() { python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; }
+listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+if answers; then echo running; exit 0; fi
+if listening; then echo busy; exit 0; fi
+bin="$(command -v agentviz)" || { echo missing; exit 0; }
+mkdir -p "$HOME/.agentbox"
+tmux kill-session -t agentviz 2>/dev/null || true
+# The full path: a tmux server keeps the PATH it started with.
+tmux new-session -d -s agentviz "'$bin' --port $PORT > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
+for i in $(seq 1 40); do answers && { echo started; exit 0; }; sleep 0.25; done
+echo failed; tail -20 "$HOME/.agentbox/agentviz.log" 2>/dev/null
+REMOTE
+}
+
+viz_running() {  # viz_ensure, installing agentviz first if it's missing
+  local out word
+  out="$(viz_ensure)"; word="$(printf '%s\n' "$out" | head -1)"
+  if [ "$word" = missing ]; then
+    viz_install; out="$(viz_ensure)"; word="$(printf '%s\n' "$out" | head -1)"
+  fi
+  case "$word" in
+    running|started) echo "   agentviz is $word on the server (port $AGENTVIZ_PORT)" ;;
+    busy) die "port $AGENTVIZ_PORT on the server is taken by something else; set AGENTVIZ_PORT to another port." ;;
+    *) printf '%s\n' "$out" | sed '1d' >&2; die "agentviz didn't start on the server (its log is above)." ;;
+  esac
+}
+
+cmd_viz() {
+  local action=open browser=yes a
+  for a in "$@"; do
+    case "$a" in
+      stop|update) action="$a" ;;
+      --no-browser) browser=no ;;
+      *) die "unknown option $a (agentbox viz [stop|update] [--no-browser])" ;;
+    esac
+  done
+  need_host
+  case "$action" in
+    stop)
+      if r "tmux kill-session -t agentviz 2>/dev/null"; then echo "agentviz stopped on the server."
+      else echo "agentviz wasn't running on the server."; fi
+      return 0 ;;
+    update)
+      viz_install
+      r "tmux kill-session -t agentviz 2>/dev/null" || true
+      viz_running
+      echo "agentviz updated. Open it with: agentbox viz"
+      return 0 ;;
+  esac
+  local_port_open "$AGENTVIZ_LOCAL_PORT" \
+    && die "localhost:$AGENTVIZ_LOCAL_PORT is in use here (another 'agentbox viz'?). Close it, or set AGENTVIZ_LOCAL_PORT."
+  viz_running
+  local url="http://localhost:$AGENTVIZ_LOCAL_PORT/"
+  echo
+  echo "agentviz: $url"
+  [ "$browser" = yes ] || url=""
+  forward "$url" "$AGENTVIZ_LOCAL_PORT" "127.0.0.1:$AGENTVIZ_LOCAL_PORT:127.0.0.1:$AGENTVIZ_PORT"
 }
 
 cmd_pull() {
@@ -476,6 +609,7 @@ case "${1:-help}" in
   status)  shift; cmd_status "$@" ;;
   stop)    shift; cmd_stop "$@" ;;
   tunnel)  shift; cmd_tunnel "$@" ;;
+  viz)     shift; cmd_viz "$@" ;;
   pull)    shift; cmd_pull "$@" ;;
   ssh)     shift; rt "$@" ;;
   update)  shift; cmd_update "$@" ;;

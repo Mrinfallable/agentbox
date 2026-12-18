@@ -10,8 +10,10 @@ PORT="${E2E_PORT:-2222}"
 NAME="agentbox-e2e-$$"
 W="$(mktemp -d)"
 SRV="/srv/agentbox-e2e-$$"
+VIZ=""
 cleanup() {
   cd /
+  [ -n "$VIZ" ] && kill -TERM -- -"$VIZ" 2>/dev/null
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   rm -rf -- "$W"
   [ -d "$SRV" ] && rm -rf -- "$SRV"
@@ -159,6 +161,40 @@ check "round 2 applies without --force" grep -q 'server again' new.txt
 check "round 2 keeps the local edit"    grep -q 'local again' a.txt
 ab push >/dev/null
 check "push works again"           on "grep -q 'local again' $P/a.txt"
+
+echo "== agentviz: agentbox viz"
+VIZ_SRC="${E2E_AGENTVIZ:-$(dirname "$(dirname "$AB")")/agentviz}"
+if [ -f "$VIZ_SRC/server.py" ] && [ -f "$VIZ_SRC/workflows" ] && [ -f "$VIZ_SRC/install.sh" ]; then
+  VPORT="${E2E_VIZ_PORT:-27788}"
+  printf 'AGENTVIZ_SOURCE="%s"\nAGENTVIZ_LOCAL_PORT=%s\n' "$VIZ_SRC" "$VPORT" >> "$P/.agentbox.conf"
+  ab viz update > "$W/viz-update.out"
+  check "installed on the server"    on "[ -x /root/.local/bin/agentviz ] && [ -f /root/.local/share/agentviz/workflows ]"
+  check "running on the server"      on "python3 -c \"import urllib.request; assert b'sessions' in urllib.request.urlopen('http://127.0.0.1:7788/api/sessions').read()\""
+  check "status mentions it"         bash -c "'$AB' -C '$P' status | grep -q 'agentviz: running'"
+  viz_up() { python3 -c "import sys, urllib.request; sys.exit(b'sessions' not in urllib.request.urlopen('http://127.0.0.1:$VPORT/api/sessions', timeout=2).read())" 2>/dev/null; }
+  wait_viz() { local i; for i in $(seq 1 60); do viz_up && return 0; sleep 0.5; done; return 1; }
+  on "tmux kill-session -t agentviz"                     # viz starts it again
+  setsid "$AB" -C "$P" viz --no-browser > "$W/viz.out" 2>&1 &
+  VIZ=$!
+  check "viz restarts it and the page answers here" wait_viz
+  on "pkill -f '[s]shd: root' || true"                   # drop the connection, as Wi-Fi would
+  sleep 1
+  check "the tunnel reconnects after a drop" wait_viz
+  port_closed() { ! (exec 3<>"/dev/tcp/127.0.0.1/$VPORT") 2>/dev/null; }
+  kill -TERM -- -"$VIZ" 2>/dev/null || true; wait "$VIZ" 2>/dev/null || true; VIZ=""; sleep 1
+  check "stopping it closes the tunnel" port_closed
+  if command -v script >/dev/null; then                  # a real Ctrl-C, through a terminal
+    { sleep 8; printf '\003'; sleep 3; } | script -qfec "'$AB' -C '$P' viz --no-browser" /dev/null > "$W/viz-tty.out" 2>&1 || true
+    check "the tunnel came up in a terminal" grep -q "agentviz: http://localhost:$VPORT" "$W/viz-tty.out"
+    sleep 1
+    check "Ctrl-C closes it"         port_closed
+    check "no tunnel left running"   bash -c "! ps -eo args | grep -q '[s]sh -nN .*:$VPORT:'"
+  fi
+  ab viz stop >/dev/null
+  check "viz stop stops it"          on "! python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7788/api/sessions', timeout=2)\" 2>/dev/null"
+else
+  echo "  (skipped: set E2E_AGENTVIZ to an agentviz clone to test agentbox viz)"
+fi
 
 echo "== a non-root user, through sudo"
 mkdir -p "$SRV" && echo hi > "$SRV/file.txt"
