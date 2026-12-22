@@ -90,10 +90,11 @@ SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o Serve
 [ -f "$AGENTBOX_KEY" ] && SSH_OPTS+=(-i "$AGENTBOX_KEY" -o IdentitiesOnly=yes)
 if [ -n "${AGENTBOX_SSH_OPTS:-}" ]; then read -ra _x <<< "$AGENTBOX_SSH_OPTS"; SSH_OPTS+=("${_x[@]}"); fi
 RSH="ssh"; for _o in "${SSH_OPTS[@]}"; do RSH+=" '$_o'"; done     # rsync -e splits on spaces, honours quotes
-need_host() { [ -n "$AGENTBOX_HOST" ] || die "no server set: put its address in AGENTBOX_HOST in $GLOBAL_CONF (agentbox init writes the file)."; }
+need_host() { laptop_only; [ -n "$AGENTBOX_HOST" ] || die "no server set: put its address in AGENTBOX_HOST in $GLOBAL_CONF (agentbox init writes the file)."; }
 DEST() { if [ -n "$AGENTBOX_USER" ]; then echo "$AGENTBOX_USER@$AGENTBOX_HOST"; else echo "$AGENTBOX_HOST"; fi; }
-r()  { need_host; ssh "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
-rt() { need_host; ssh -t "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
+# On the server itself (ON_SERVER, below) "the server" is here: run the command here instead.
+r()  { if [ "$ON_SERVER" = yes ]; then here_sh "$@"; return; fi; need_host; ssh "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
+rt() { if [ "$ON_SERVER" = yes ]; then here_sh "$@"; return; fi; need_host; ssh -t "${SSH_OPTS[@]}" "$(DEST)" "$@"; }
 RPATH='export PATH="$HOME/.local/bin:$PATH";'
 retry() {  # rsync resumes (--partial), so a retry after a dropped connection carries on
   local n=0
@@ -142,6 +143,259 @@ pull_excludes() {  # on the way back, also .git (commits stay where they're made
 }
 running_session() { r "tmux has-session -t $(q "$SESSION_NAME") 2>/dev/null"; }
 
+# ---------------------------------------------------------------- where the project lives
+# The server keeps a list of the projects pushed to it, one absolute path per line. With no
+# server set and this project on that list, agentbox is running on the server itself: then
+# r and rt run their commands here, so start, attach, status and stop work as they are, and
+# what only makes sense from the laptop (need_host, laptop_only) says so.
+AB_CMD="${1:-help}"
+ON_SERVER=no
+if [ -z "$AGENTBOX_HOST" ] && grep -qsxF -- "$ROOT" "$HOME/.agentbox/projects.list"; then ON_SERVER=yes; fi
+here_sh() { (cd "$HOME" && exec bash -c "$*"); }   # what ssh does: the command, from the home folder
+laptop_only() {
+  [ "$ON_SERVER" = yes ] || return 0
+  die "'agentbox $AB_CMD' is run from your laptop: this is the server, where $ROOT lives (here, start, attach, status, stop, watch and viz work)."
+}
+
+# The project's home: the laptop (the default: you edit there and push) or the server (you
+# work there; pushes refuse and a pull brings a copy back). Recorded in both places: the
+# laptop's record says what this computer chose, the server's what any computer chose.
+HOME_REC="$STATE/home-server"                 # holds the date the server became home
+RHOME_REC=".agentbox/home-$KEY_NAME"          # the same on the server, from its home folder
+
+# One trip to the server for what a push, a pull or 'home' needs to know: R_HOME (the server
+# user's home folder), R_UNPULLED (when a session started since the last pull) and R_HOMED
+# (since when the server is this project's home), each "" if not.
+server_facts() {
+  local out f
+  out="$(r "mkdir -p .agentbox/backups && chmod 700 .agentbox/backups; printf '%s\n' \"\$HOME\" \"\$(cat .agentbox/unpulled-$KEY_NAME 2>/dev/null)\" \"\$(cat $RHOME_REC 2>/dev/null)\"")" \
+    || die "can't reach $AGENTBOX_HOST."
+  mapfile -t f <<< "$out"
+  R_HOME="${f[0]:-}"; R_UNPULLED="${f[1]:-}"; R_HOMED="${f[2]:-}"
+  [ -n "$R_HOME" ] || die "can't reach $AGENTBOX_HOST."
+}
+home_since() {  # since when the server is home ("" if it isn't); after server_facts
+  if [ -n "${R_HOMED:-}" ]; then echo "$R_HOMED"; elif [ -f "$HOME_REC" ]; then cat "$HOME_REC"; fi
+}
+
+# Add this project to the server's list (once), and run "$1", more shell, in the same trip.
+register_project() {
+  local f=.agentbox/projects.list
+  r "mkdir -p .agentbox && touch $f && { grep -qxF -- $(q "$ROOT") $f || printf '%s\n' $(q "$ROOT") >> $f; }${1:+ && $1}"
+}
+
+# This computer's files and git refs now, as push records them: $TMPD/base-<id>.txt, with the
+# filters a pull uses, and $TMPD/refs-<id>.txt.
+list_here() {
+  local u h ex
+  for u in "${UNITS[@]}"; do
+    [ -d "$u" ] || die "not a folder: $u"
+    h="$(unit_id "$u")"
+    mapfile -t ex < <(pull_excludes "$u")
+    rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$TMPD/base-$h.txt"
+    python3 "$LIB/manifest.py" refs "$u" > "$TMPD/refs-$h.txt"
+  done
+}
+
+# What changed on the server since the last push or pull, folder by folder, compared the way
+# a pull compares (the baseline is both machines' files as of then). Only what a push would
+# overwrite or delete counts: a file the server has just as this computer has it now (say,
+# after a push that broke off half way) is left out. Needs list_here first. $1: yes to also
+# compare the git branches and tags with the last push, since a push replaces the server's
+# .git and a pull never brings it back. Prints what changed; returns 3 if anything did.
+#
+# What is left out, and why:
+#   EXCLUDE        never travels either way.
+#   NO_PULL        the server's own state by design (uploads, caches): a pull never brings
+#                  it back, so the laptop's copy is what a push sends, as before.
+#   SQLITE_DBS     one way by design: the server's copies change whenever an agent or a dev
+#                  server runs the app, and every push replaces them with a fresh snapshot.
+#                  Checking them would block every push. 'push --force' saves them first.
+#   ENV_FILES      made from the laptop's copy at every push. A server copy that differs
+#                  from what the last push wrote is saved before it is replaced (save_copies),
+#                  and the push says so; it doesn't block.
+#   .git           only its branches, tags, stash and HEAD ($1), not its other files, which
+#                  git rewrites on its own (the index, logs, FETCH_HEAD).
+changed_on_server() {
+  local u h rc any=0 out ex refs
+  for u in "${UNITS[@]}"; do
+    h="$(unit_id "$u")"
+    [ -f "$STATE/base-$h.txt" ] || continue          # never pushed from here: as before
+    rc=0
+    r "cd $(q "$u") 2>/dev/null || exit 9; python3 - refs . 2>/dev/null || echo '?'" \
+      < "$LIB/manifest.py" > "$TMPD/server-refs-$h.txt" || rc=$?
+    [ "$rc" = 9 ] && continue                        # not on the server: nothing to overwrite
+    [ "$rc" = 0 ] || die "can't reach $AGENTBOX_HOST."
+    mapfile -t ex < <(pull_excludes "$u")
+    retry rsync "${RS[@]}" --list-only -e "$RSH" "${ex[@]}" "$(DEST):$u/" > "$TMPD/server-$h.txt"
+    refs=("" "" "")
+    [ "${1:-}" = yes ] && refs=("$STATE/refs-$h.txt" "$TMPD/server-refs-$h.txt" "$TMPD/refs-$h.txt")
+    rc=0
+    out="$(python3 "$LIB/manifest.py" drift "on the server" "$STATE/base-$h.txt" "$TMPD/server-$h.txt" \
+      "$TMPD/base-$h.txt" "${refs[@]}")" || rc=$?
+    case "$rc" in
+      0|4) ;;
+      3) any=1; echo "-- $u"; printf '%s\n' "$out" ;;
+      *) die "couldn't compare $u with the server." ;;
+    esac
+  done
+  [ "$any" = 0 ] || return 3
+}
+
+changed_here() {  # the same for this computer's files and refs (after list_here)
+  local u h rc any=0 out
+  for u in "${UNITS[@]}"; do
+    h="$(unit_id "$u")"
+    rc=0
+    out="$(python3 "$LIB/manifest.py" drift "here" "$STATE/base-$h.txt" "$TMPD/base-$h.txt" "" \
+      "$STATE/refs-$h.txt" "$TMPD/refs-$h.txt" "")" || rc=$?
+    case "$rc" in
+      0|4) ;;
+      3) any=1; echo "-- $u"; printf '%s\n' "$out" ;;
+      *) die "couldn't compare $u with the last push." ;;
+    esac
+  done
+  [ "$any" = 0 ] || return 3
+}
+
+# Before a push replaces them, save on the server, into $1 (a backup folder there, under each
+# file's full path): env files that differ from what the last push wrote (someone edited the
+# server's copy), and with $2 = yes (--force) every env file and database the push replaces.
+# Prints what it saved. Runs before anything is sent, so a failure here changes nothing.
+save_copies() {
+  local bk="$1" force="$2" items=() p a
+  for p in "${ENV_FILES[@]}"; do
+    a="$(abspath "$p")"; [ -f "$a" ] || continue        # not sent, so not replaced
+    items+=(env "$a" "$(cat "$STATE/env-$(unit_id "$a").sha256" 2>/dev/null || true)")
+  done
+  if [ "$force" = yes ]; then
+    for p in "${SQLITE_DBS[@]}"; do a="$(abspath "$p")"; [ -f "$a" ] && items+=(db "$a" ""); done
+  fi
+  [ "${#items[@]}" -gt 0 ] || return 0
+  r "python3 - $(q "$bk") $(q "$force") $(qa "${items[@]}")" <<'PY'
+import hashlib, os, shutil, sqlite3, sys, urllib.parse
+bk, force, items = sys.argv[1], sys.argv[2] == 'yes', sys.argv[3:]
+for kind, path, sent in zip(items[0::3], items[1::3], items[2::3]):
+    if not os.path.isfile(path):
+        continue
+    if kind == 'env':
+        with open(path, 'rb') as f:
+            have = hashlib.sha256(f.read()).hexdigest()
+        # Unchanged since the last push wrote it: this computer can make it again.
+        if have == sent or not (sent or force):
+            continue
+    elif not force:
+        continue
+    dst = bk + path
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    if kind == 'db':   # a consistent copy, even while the app has it open
+        src = sqlite3.connect('file:' + urllib.parse.quote(path) + '?mode=ro', uri=True)
+        out = sqlite3.connect(dst)
+        src.backup(out); out.close(); src.close()
+    else:
+        shutil.copyfile(path, dst)
+    os.chmod(dst, 0o600)
+    print(kind, path)
+PY
+}
+
+# After a push: what it saved on the server first. $1: the backup folder there; $2: yes for
+# --force; $3: what save_copies printed.
+push_saved_report() {
+  local shown="~/.agentbox/backups/$KEY_NAME/${1##*/}" kind path n
+  while read -r kind path; do
+    if [ "$kind" = env ] && [ "$2" != yes ]; then
+      echo "The server's copy of $path had been edited there since the last push."
+      echo "This push replaced it; the server's version is saved there in $shown/ (under its full path)."
+      echo "Settings only the server needs belong in ENV_APPEND in .agentbox.conf."
+    fi
+  done <<< "$3"
+  [ "$2" = yes ] || return 0
+  n="$(r "d=$(q "$1"); [ -d \"\$d\" ] && find \"\$d\" -depth -type d -empty -delete; if [ -d \"\$d\" ]; then find \"\$d\" ! -type d | wc -l; else echo 0; fi")"
+  if [ "$((n))" -gt 0 ]; then
+    echo "Saved first: $((n)) file(s) on the server that this push replaced or deleted, in $shown/ there (under their full paths)."
+  else
+    echo "Nothing on the server was replaced or deleted, so nothing needed saving."
+  fi
+}
+
+sha256_of() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+
+cmd_home() {
+  laptop_only
+  [ $# -le 1 ] || die "usage: agentbox home [server|laptop]"
+  local other=""
+  case "${1:-}" in
+    "")
+      # Another computer may have made the server the home: push checks the server too.
+      if [ ! -f "$HOME_REC" ] && [ -n "$AGENTBOX_HOST" ]; then
+        other="$(r "cat $RHOME_REC 2>/dev/null" 2>/dev/null || true)"
+      fi
+      if [ -f "$HOME_REC" ] || [ -n "$other" ]; then
+        if [ -n "$other" ]; then echo "home: server (since $other, set from another computer)"
+        else echo "home: server (since $(cat "$HOME_REC"))"; fi
+        echo "You work on the server (VS Code Remote-SSH, vscode.dev, the Claude app); 'agentbox push' refuses."
+        echo "'agentbox pull --apply' brings a copy here. 'agentbox home laptop' moves the home back here."
+      else
+        echo "home: laptop"
+        echo "You edit here and 'agentbox push' sends the project to the server. 'agentbox home server' makes the server its home."
+      fi ;;
+    server) home_server ;;
+    laptop) home_laptop ;;
+    *) die "usage: agentbox home [server|laptop]" ;;
+  esac
+}
+
+home_server() {
+  need_host; check_rsync
+  local u
+  for u in "${UNITS[@]}"; do
+    [ -f "$STATE/last-push" ] && [ -f "$STATE/base-$(unit_id "$u").txt" ] \
+      || die "push the project first ('agentbox push'): the server needs a full copy before it becomes the project's home."
+  done
+  server_facts
+  local since; since="$(home_since)"
+  if [ -z "$since" ]; then
+    note "Checking that this computer and the server hold the same files"
+    list_here
+    if ! changed_here; then
+      die "you changed the files above here since the last push. Send them first with 'agentbox push', then run 'agentbox home server' again."
+    fi
+    if ! changed_on_server no; then
+      die "the server's copy changed since the last push or pull (above). Bring it here first with 'agentbox pull --apply', so this computer keeps a full copy, then run 'agentbox home server' again."
+    fi
+    since="$(date '+%Y-%m-%d %H:%M')"
+  fi
+  register_project "printf '%s\n' $(q "$since") > $RHOME_REC"
+  mkdir -p "$STATE"; printf '%s\n' "$since" > "$HOME_REC"
+  echo "home: server (since $since)"
+  echo "The server's copy of $ROOT is the one you work in now: VS Code Remote-SSH, vscode.dev or the Claude app."
+  echo "'agentbox push' refuses from now on, so this copy can't overwrite that work. 'agentbox pull --apply'"
+  echo "brings a copy here (for offline work or a backup). 'agentbox home laptop' moves the home back here."
+}
+
+home_laptop() {
+  need_host; check_rsync
+  local rc=0
+  r "rm -f $RHOME_REC" || rc=$?
+  rm -f "$HOME_REC"
+  if [ "$rc" != 0 ]; then
+    echo "home: laptop (on this computer; the server couldn't be reached to tell it too)"
+    echo "If the server comes back, run 'agentbox home laptop' again: until it knows, a push from any computer refuses."
+    return 0
+  fi
+  echo "home: laptop"
+  echo "You edit here again, and 'agentbox push' sends the project to the server."
+  local has=yes u
+  for u in "${UNITS[@]}"; do [ -f "$STATE/base-$(unit_id "$u").txt" ] || has=no; done
+  if [ "$has" = yes ]; then
+    list_here
+    if ! changed_on_server yes; then
+      echo "The server has the changes above, which this computer hasn't got: run 'agentbox pull --apply' before you edit here."
+    fi
+  fi
+}
+
 # ---------------------------------------------------------------- commands -------------
 cmd_help() {
   echo "agentbox $VERSION: run Claude Code agents on your own server. Project: $ROOT"
@@ -149,6 +403,7 @@ cmd_help() {
 }
 
 cmd_init() {
+  laptop_only
   note "Project: $ROOT"
   if [ ! -f "$AGENTBOX_KEY" ]; then
     mkdir -p "$(dirname "$AGENTBOX_KEY")"
@@ -270,28 +525,41 @@ cmd_push() {
   need_host; check_rsync
   local force=no a u h p
   for a in "$@"; do case "$a" in --force) force=yes ;; *) die "unknown option $a" ;; esac; done
-  local marker=".agentbox/unpulled-$KEY_NAME" waiting
-  waiting="$(r "cat $marker 2>/dev/null || echo none")" || die "can't reach $AGENTBOX_HOST."
-  if [ "$waiting" != none ] && [ "$force" != yes ]; then
-    die "the server has results for this project that you haven't pulled (session started $waiting). Run 'agentbox pull' first, or 'agentbox push --force' to overwrite them."
+  server_facts
+  local since; since="$(home_since)"
+  if [ -n "$since" ] && [ "$force" != yes ]; then
+    die "this project's home is the server (since $since): the work happens there now, and this copy may be out of date, so nothing was sent. 'agentbox pull --apply' brings the server's copy here; 'agentbox home laptop' makes this computer the home again; 'agentbox push --force' sends this copy anyway (what it replaces on the server is saved first)."
   fi
-  for u in "${UNITS[@]}"; do [ -d "$u" ] || die "not a folder: $u"; done
+  if [ -n "$R_UNPULLED" ] && [ "$force" != yes ]; then
+    die "the server has results for this project that you haven't pulled (session started $R_UNPULLED). Run 'agentbox pull' first, or 'agentbox push --force' to overwrite them."
+  fi
 
   note "Recording this computer's files (to tell your edits from the server's when you pull)"
-  for u in "${UNITS[@]}"; do
-    mapfile -t ex < <(pull_excludes "$u")
-    rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$TMPD/base-$(unit_id "$u").txt"
-  done
+  list_here
+  # Someone may have worked on the server directly (VS Code Remote-SSH, say), with no session.
+  local ts rbk; ts="$(date +%Y%m%d-%H%M%S)"
+  rbk="$R_HOME/.agentbox/backups/$KEY_NAME/$ts"
+  if ! changed_on_server yes; then
+    if [ "$force" != yes ]; then
+      die "the server's copy changed since the last push or pull (above), and a push would overwrite that, so nothing was sent. Bring the changes here first with 'agentbox pull --apply' (it keeps your own edits), or 'agentbox push --force' to overwrite them (the server's versions are saved there first, in ~/.agentbox/backups/$KEY_NAME/). If they are files the server makes by itself (caches, logs), add them to EXCLUDE or NO_PULL in .agentbox.conf."
+    fi
+    echo "   --force: these are replaced, and saved first on the server"
+  fi
 
   local dirs=("${UNITS[@]}")
   for p in "${SQLITE_DBS[@]}" "${ENV_FILES[@]}"; do dirs+=("$(dirname "$(abspath "$p")")"); done
   remote_mkdirs "${dirs[@]}" .agentbox
+  local saved; saved="$(save_copies "$rbk" "$force")" \
+    || die "couldn't save the server's copies of the files above first (the message above says why), so nothing was sent."
 
   note "Copying ${#UNITS[@]} folder(s): the first push sends everything, later ones only changes"
+  local bkopt=()
   for u in "${UNITS[@]}"; do
     echo "   $u"
     mapfile -t ex < <(unit_excludes "$u")
-    retry rsync "${RS[@]}" -z --partial --delete -e "$RSH" "${ex[@]}" "$u/" "$(DEST):$u/"
+    # --force: every server file this replaces or deletes goes to the backup folder first.
+    [ "$force" = yes ] && bkopt=(--backup "--backup-dir=$rbk$u")
+    retry rsync "${RS[@]}" -z --partial --delete "${bkopt[@]}" -e "$RSH" "${ex[@]}" "$u/" "$(DEST):$u/"
   done
 
   if [ "${#SQLITE_DBS[@]}" -gt 0 ]; then
@@ -327,6 +595,7 @@ with open(src) as f, open(dst, 'w') as out:
 PY
       [ -n "$ENV_APPEND" ] && printf '\n# Added by agentbox for the server\n%s\n' "$ENV_APPEND" >> "$TMPD/env"
       retry rsync -z --chmod=F600 -e "$RSH" "$TMPD/env" "$(DEST):$a"
+      mkdir -p "$STATE"; sha256_of "$TMPD/env" > "$STATE/env-$(unit_id "$a").sha256"   # for save_copies
       rm -f "$TMPD/env"; echo "   $a"
     done
   fi
@@ -353,13 +622,18 @@ PY
   fi
 
   mkdir -p "$STATE"
-  for u in "${UNITS[@]}"; do h="$(unit_id "$u")"; mv "$TMPD/base-$h.txt" "$STATE/base-$h.txt"; done
+  for u in "${UNITS[@]}"; do
+    h="$(unit_id "$u")"; mv "$TMPD/base-$h.txt" "$STATE/base-$h.txt"; mv "$TMPD/refs-$h.txt" "$STATE/refs-$h.txt"
+  done
   date '+%Y-%m-%d %H:%M' > "$STATE/last-push"
+  register_project
   echo
+  push_saved_report "$rbk" "$force" "$saved"
   echo "Pushed. Start Claude on the server with: agentbox start"
 }
 
 cmd_login() {
+  laptop_only
   echo "Claude opens on the server. Type /login, open the link it prints in a browser here,"
   echo "sign in, paste the code back, trust the folder if asked, then type /exit."
   echo "Sign in to the Claude app on your phone with the same account, so it can get pushes."
@@ -389,6 +663,7 @@ cmd_status() {
 if python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; then
   echo "agentviz: running (agentbox viz opens it)"
 fi
+if [ -f "$HOME/.agentbox/home-$KEY" ]; then echo "home: server (since $(cat "$HOME/.agentbox/home-$KEY"))"; else echo "home: laptop"; fi
 echo "Server time $(date '+%Y-%m-%d %H:%M %Z') · load $(cut -d' ' -f1-3 /proc/loadavg) · memory free $(free -h | awk '/Mem:/{print $7}') · disk free $(df -h "$HOME" | awk 'NR==2{print $4}')"
 [ -f "$HOME/.agentbox/unpulled-$KEY" ] && echo "This project has results waiting to be pulled (session started $(cat "$HOME/.agentbox/unpulled-$KEY"))."
 if ! tmux ls >/dev/null 2>&1; then echo "No sessions running."; exit 0; fi
@@ -685,6 +960,14 @@ cmd_pull() {
   for a in "$@"; do case "$a" in --apply) apply=yes ;; --force) force=yes ;; *) die "unknown option $a" ;; esac; done
   local ts; ts="$(date +%Y%m%d-%H%M%S)"
   local plan="$STATE/pull-$ts"; mkdir -p "$plan"
+  # With the server as the project's home, a pull brings a copy of it here: wherever the two
+  # differ the server's version wins, with no --force, and yours goes to the backup.
+  local wins="" since; server_facts; since="$(home_since)"
+  if [ -n "$since" ]; then
+    wins=server-wins
+    echo "This project's home is the server (since $since): a pull makes this copy match it. Where the two differ,"
+    echo "the server's version wins, and yours goes to the backup."
+  fi
   note "Comparing the server with this computer (nothing is copied yet)"
   local present=()
   for u in "${UNITS[@]}"; do
@@ -696,7 +979,7 @@ cmd_pull() {
     rsync "${RS[@]}" --list-only "${ex[@]}" "$u/" > "$plan/$h.local"
     retry rsync "${RS[@]}" --delete --dry-run --itemize-changes -e "$RSH" "${ex[@]}" "$(DEST):$u/" "$u/" > "$plan/$h.itemize"
     echo "-- $u"
-    rc=0; python3 "$LIB/manifest.py" plan "$plan/$h" "$STATE/base-$h.txt" || rc=$?
+    rc=0; python3 "$LIB/manifest.py" plan "$plan/$h" "$STATE/base-$h.txt" $wins || rc=$?
     case "$rc" in 0) ;; 3) conflicts=1 ;; 4) nobase=1 ;; *) die "couldn't compare $u" ;; esac
   done
   if [ "$apply" != yes ]; then
@@ -745,6 +1028,7 @@ cmd_pull() {
   fi
   echo
   echo "Pulled. To undo: bash $bk/rollback.sh"
+  [ -z "$since" ] || echo "The project's home is still the server: work there, or 'agentbox home laptop' to work here instead."
   cat "$bk"/*.new-files 2>/dev/null | grep -E '(^|/)migrations?/' | sed 's/^/  new migration file: /' || true
   if cat "$bk"/*.changed "$bk"/*.new-files 2>/dev/null | grep -qE '(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile\.lock|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Gemfile\.lock|go\.sum|Cargo\.lock)$'; then
     echo "  Dependency files changed: reinstall them here."
@@ -770,7 +1054,8 @@ case "${1:-help}" in
   viz)     shift; cmd_viz "$@" ;;
   watch)   shift; cmd_watch "$@" ;;
   pull)    shift; cmd_pull "$@" ;;
-  ssh)     shift; rt "$@" ;;
+  home)    shift; cmd_home "$@" ;;
+  ssh)     shift; laptop_only; rt "$@" ;;
   update)  shift; cmd_update "$@" ;;
   _open)   shift; open_url "$1" || open_elsewhere_hint "$1" "${2:-$AGENTVIZ_LOCAL_PORT}" ;;   # for tests
   version|--version) echo "$VERSION" ;;
