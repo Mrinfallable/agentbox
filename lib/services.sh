@@ -315,7 +315,8 @@ cron_ensure() {  # one @reboot line for this user, whatever else the crontab hol
   fi
   line="$(cron_line)"
   cur="$(crontab -l 2>/dev/null || true)"
-  if [ "$(printf '%s\n' "$cur" | grep -cF "$CRON_MARK")" = 1 ] && printf '%s\n' "$cur" | grep -qxF "$line"; then return 0; fi
+  # grep reads a string, not a pipe: with pipefail, grep -q quitting early could fail the writer.
+  if [ "$(grep -cF "$CRON_MARK" <<< "$cur")" = 1 ] && grep -qxF "$line" <<< "$cur"; then return 0; fi
   { [ -z "$cur" ] || printf '%s\n' "$cur" | grep -vF "$CRON_MARK"; echo "$line"; } | crontab - \
     || echo "  note: couldn't add the @reboot line to your crontab, so the services won't start again after a restart."
 }
@@ -325,7 +326,7 @@ cron_tidy() {  # no project has services any more: take the line out
   for f in "$STATE_ROOT"/*/defs; do [ -f "$f" ] && return 0; done
   command -v crontab >/dev/null || return 0
   cur="$(crontab -l 2>/dev/null || true)"
-  printf '%s\n' "$cur" | grep -qF "$CRON_MARK" || return 0
+  grep -qF "$CRON_MARK" <<< "$cur" || return 0
   printf '%s\n' "$cur" | grep -vF "$CRON_MARK" | crontab -
 }
 
@@ -415,7 +416,7 @@ project() {
       return "$rc" ;;
     logs|logpath)
       n="${1:-}"
-      if [ -z "$n" ] || ! names_of "$key" | grep -qxF -- "$n"; then
+      if [ -z "$n" ] || ! grep -qxF -- "$n" < <(names_of "$key"); then
         echo "There is no service called '${n}'. This project's: $(names_of "$key" | paste -sd' ' -)" >&2; return 1
       fi
       if [ "$action" = logpath ]; then echo "$LOG_ROOT/$key/$n.log"; return 0; fi

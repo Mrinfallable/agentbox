@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# agentbox: run Claude Code on a server you rent, so long agent runs survive a flaky
-# connection. Watch them from claude.ai/code or the Claude app, get a push notification when
-# they finish, and copy the results back with a backup and a rollback script. See README.md.
+# agentbox: run Claude Code agents and your project's dev servers on a server of your own, and
+# work there from anywhere: VS Code (Remote-SSH or vscode.dev), the Claude app, and agentbox's
+# own dashboard. It also moves a project there and back (push; pull, three-way, with a backup
+# and a rollback script). See README.md.
 set -euo pipefail
 VERSION=0.1.0
 
@@ -56,6 +57,9 @@ PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUD
 NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
 SESSION_NAME=""; BACKUP_DIR=""; SERVER_NOTES=""
 INSTALL_AGENTVIZ=yes; AGENTVIZ_PORT=7788; AGENTVIZ_LOCAL_PORT=17788
+# More names the dashboard answers to (--allow-host), such as '*.devtunnels.ms' for vscode.dev.
+# The dashboard reads this from its environment too, so that counts as the starting value.
+AGENTVIZ_ALLOW_HOSTS="${AGENTVIZ_ALLOW_HOSTS-}"
 SERVICES=()   # dev servers kept running on the server: "name|folder|command" (agentbox services)
 GLOBAL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox/config"
 PROJECT_CONF="$ROOT/.agentbox.conf"
@@ -74,7 +78,13 @@ if [ -f "$GLOBAL_CONF" ]; then . "$GLOBAL_CONF"; old_settings "$GLOBAL_CONF"; fi
 # shellcheck disable=SC1090
 if [ -f "$PROJECT_CONF" ]; then . "$PROJECT_CONF"; old_settings "$PROJECT_CONF"; fi
 for _v in HOST USER PORT KEY; do eval "[ \"\$_env_$_v\" = __unset__ ] || AGENTBOX_$_v=\"\$_env_$_v\""; done
-[ -n "$SESSION_NAME" ] || SESSION_NAME="$(basename "$ROOT" | sed 's/[^A-Za-z0-9_-]/-/g')"
+# tmux sessions called agentviz (the dashboard) and svc-* (agentbox services) aren't agents';
+# a project folder with one of those names gets another.
+reserved_session() { [ "$1" = agentviz ] || [[ "$1" == svc-* ]]; }
+if [ -z "$SESSION_NAME" ]; then
+  SESSION_NAME="$(basename "$ROOT" | sed 's/[^A-Za-z0-9_-]/-/g')"
+  if reserved_session "$SESSION_NAME"; then SESSION_NAME="claude-$SESSION_NAME"; fi
+fi
 STATE="${AGENTBOX_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agentbox/$KEY_NAME}"
 abspath() {  # a path from the config: absolute, ~/…, or relative to the project folder
   case "$1" in /*) echo "$1" ;; "~/"*) echo "$HOME/${1#\~/}" ;; *) echo "$ROOT/$1" ;; esac
@@ -155,7 +165,7 @@ if [ -z "$AGENTBOX_HOST" ] && grep -qsxF -- "$ROOT" "$HOME/.agentbox/projects.li
 here_sh() { (cd "$HOME" && exec bash -c "$*"); }   # what ssh does: the command, from the home folder
 laptop_only() {
   [ "$ON_SERVER" = yes ] || return 0
-  die "'agentbox $AB_CMD' is run from your laptop: this is the server, where $ROOT lives (here, start, attach, status, stop, watch and viz work)."
+  die "'agentbox $AB_CMD' is run from your laptop: this is the server, where $ROOT lives. Here, these work: start, attach, status, stop, services, home (to see it), viz, watch and vscode tunnel."
 }
 
 # The project's home: the laptop (the default: you edit there and push) or the server (you
@@ -181,8 +191,8 @@ home_since() {  # since when the server is home ("" if it isn't); after server_f
 
 # Add this project to the server's list (once), and run "$1", more shell, in the same trip.
 register_project() {
-  local f=.agentbox/projects.list
-  r "mkdir -p .agentbox && touch $f && { grep -qxF -- $(q "$ROOT") $f || printf '%s\n' $(q "$ROOT") >> $f; }${1:+ && $1}"
+  local lst=.agentbox/projects.list
+  r "mkdir -p .agentbox && touch $lst && { grep -qxF -- $(q "$ROOT") $lst || printf '%s\n' $(q "$ROOT") >> $lst; }${1:+ && $1}"
 }
 
 # This computer's files and git refs now, as push records them: $TMPD/base-<id>.txt, with the
@@ -323,8 +333,18 @@ push_saved_report() {
 sha256_of() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
 
 cmd_home() {
-  laptop_only
   [ $# -le 1 ] || die "usage: agentbox home [server|laptop]"
+  if [ "$ON_SERVER" = yes ]; then   # on the server: say which copy this is; moving it is the laptop's job
+    [ -z "${1:-}" ] || laptop_only
+    if [ -f "$HOME/$RHOME_REC" ]; then
+      echo "home: server (since $(cat "$HOME/$RHOME_REC"))"
+      echo "This copy, on the server, is the one the work happens in."
+    else
+      echo "home: laptop"
+      echo "This is a working copy: the project's home is a laptop, which pushes it here and pulls the work back."
+    fi
+    return 0
+  fi
   local other=""
   case "${1:-}" in
     "")
@@ -399,7 +419,7 @@ home_laptop() {
 
 # ---------------------------------------------------------------- commands -------------
 cmd_help() {
-  echo "agentbox $VERSION: run Claude Code agents on your own server. Project: $ROOT"
+  echo "agentbox $VERSION: Claude Code agents and your project on your own server, from anywhere. Project: $ROOT"
   sed -n '/^## Commands/,/^## /p' "$HERE/README.md" | sed '1d;$d' | grep -v '^```'
 }
 
@@ -422,7 +442,9 @@ AGENTBOX_KEY="$AGENTBOX_KEY"           # used if the file exists; otherwise ~/.s
 
 # The dashboard of your agents (agentbox viz in the browser, agentbox watch in the terminal).
 INSTALL_AGENTVIZ=yes                   # setup installs it on the server
+AGENTVIZ_PORT=7788                     # its port on the server (loopback only)
 AGENTVIZ_LOCAL_PORT=17788              # open it here at http://localhost:17788
+# AGENTVIZ_ALLOW_HOSTS="*.devtunnels.ms"   # to open it through vscode.dev's Ports panel
 EOF
     echo "   wrote $GLOBAL_CONF: put the server's address in it"
   fi
@@ -444,7 +466,9 @@ EOF
   echo "The public key to give your server provider:"
   echo "  $(cat "$AGENTBOX_KEY.pub")"
   echo
-  echo "Then: agentbox setup, agentbox push, agentbox login (once), agentbox start"
+  echo "Then: agentbox setup, agentbox push, agentbox login (once)."
+  echo "To work on the server from anywhere: agentbox home server, then agentbox vscode (or vscode tunnel)."
+  echo "To keep working here and send agents work: agentbox start, then agentbox pull."
 }
 
 cmd_setup() {
@@ -643,6 +667,9 @@ cmd_login() {
 
 cmd_start() {
   [ $# -eq 0 ] || SESSION_NAME="$1"
+  if reserved_session "$SESSION_NAME"; then
+    die "the session name '$SESSION_NAME' is kept for $([ "$SESSION_NAME" = agentviz ] && echo "the dashboard" || echo "agentbox services"): choose another (agentbox start NAME, or SESSION_NAME in .agentbox.conf)."
+  fi
   if running_session; then
     echo "Session '$SESSION_NAME' is already running: watch it in claude.ai/code, the Claude app, or 'agentbox attach'."
     return 0
@@ -660,16 +687,20 @@ cmd_start() {
 cmd_attach() { [ $# -eq 0 ] || SESSION_NAME="$1"; rt "tmux attach -t $(q "$SESSION_NAME")"; }
 
 cmd_status() {
+  # One block: the server, then this project (its home, results waiting, its dev servers), the
+  # dashboard, then each agent session's last lines. The dashboard's own session and the
+  # services' (svc-*) aren't agents, so they aren't listed as sessions.
   r "KEY=$(q "$KEY_NAME") PORT=$(q "$AGENTVIZ_PORT") bash -s" <<'REMOTE'
-if python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; then
-  echo "agentviz: running (agentbox viz opens it)"
-fi
-if [ -f "$HOME/.agentbox/home-$KEY" ]; then echo "home: server (since $(cat "$HOME/.agentbox/home-$KEY"))"; else echo "home: laptop"; fi
 echo "Server time $(date '+%Y-%m-%d %H:%M %Z') · load $(cut -d' ' -f1-3 /proc/loadavg) · memory free $(free -h | awk '/Mem:/{print $7}') · disk free $(df -h "$HOME" | awk 'NR==2{print $4}')"
+if [ -f "$HOME/.agentbox/home-$KEY" ]; then echo "home: server (since $(cat "$HOME/.agentbox/home-$KEY"))"; else echo "home: laptop"; fi
 [ -f "$HOME/.agentbox/unpulled-$KEY" ] && echo "This project has results waiting to be pulled (session started $(cat "$HOME/.agentbox/unpulled-$KEY"))."
-# This project's dev servers (agentbox services), one line each; their sessions aren't listed below.
 [ -f "$HOME/.agentbox/services.sh" ] && bash "$HOME/.agentbox/services.sh" brief "$KEY"
-sessions="$(tmux ls -F '#S' 2>/dev/null | grep -v '^svc-')"
+if python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; then
+  echo "dashboard: running (agentbox viz opens it)"
+else
+  echo "dashboard: not running (agentbox viz starts it)"
+fi
+sessions="$(tmux ls -F '#S' 2>/dev/null | grep -v -e '^svc-' -e '^agentviz$')"
 if [ -z "$sessions" ]; then echo "No sessions running."; exit 0; fi
 for s in $sessions; do
   echo; echo "== session $s"
@@ -818,26 +849,41 @@ viz_install() {
   # A dashboard left running would serve the new page from the old server code: stop it,
   # and the caller starts it again (viz_restart).
   VIZ_WAS_RUNNING=no
-  if r "tmux kill-session -t agentviz 2>/dev/null"; then VIZ_WAS_RUNNING=yes; fi
+  if viz_stop; then VIZ_WAS_RUNNING=yes; fi
 }
 VIZ_WAS_RUNNING=no
+# Stop the dashboard's tmux session on the server, and wait (up to 10 s) until its port is
+# free, so what comes next doesn't find the old one still answering. Fails if none ran.
+viz_stop() {
+  r "PORT=$(q "$AGENTVIZ_PORT") bash -c $(q 'tmux kill-session -t agentviz 2>/dev/null || exit 1
+for i in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || exit 0; sleep 0.25; done')"
+}
 viz_restart() { if [ "$VIZ_WAS_RUNNING" = yes ]; then viz_running; fi; }
 
-# Make sure the dashboard answers on the server; start it in a tmux session if not.
+# Make sure the dashboard answers on the server; start it in a tmux session if not. One
+# started with other settings (AGENTVIZ_PORT, AGENTVIZ_ALLOW_HOSTS) is started again with these.
 # Prints one word: running, started, missing, busy or failed (then the log).
 viz_ensure() {
-  { printf '%s\n' "$VIZ_CMD"; cat <<'REMOTE'; } | r "PORT=$(q "$AGENTVIZ_PORT") bash -s"
+  { printf '%s\n' "$VIZ_CMD"; cat <<'REMOTE'; } | r "PORT=$(q "$AGENTVIZ_PORT") ALLOW=$(q "$AGENTVIZ_ALLOW_HOSTS") bash -s"
 answers() { python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 # First: an old, separate agentviz may be the one answering. Installing replaces and restarts it.
 viz_cmd agentviz server.py || { echo missing; exit 0; }
-if answers; then echo running; exit 0; fi
+read -ra pats <<< "$ALLOW"                      # read, not a for loop: '*.devtunnels.ms' stays whole
+for p in "${pats[@]}"; do CMD+=(--allow-host "$p"); done
+# Full paths: a tmux server keeps the PATH it started with.
+printf -v line '%q ' "${CMD[@]}"; line+="--port $PORT"
+was="$HOME/.agentbox/agentviz.cmd"              # what the running one was started with
+if answers; then
+  if [ "$(cat "$was" 2>/dev/null)" = "$line" ] || ! tmux has-session -t agentviz 2>/dev/null; then echo running; exit 0; fi
+  tmux kill-session -t agentviz 2>/dev/null
+  for i in $(seq 1 40); do listening || break; sleep 0.25; done
+fi
 if listening; then echo busy; exit 0; fi
 mkdir -p "$HOME/.agentbox"
 tmux kill-session -t agentviz 2>/dev/null || true
-# Full paths: a tmux server keeps the PATH it started with.
-printf -v line '%q ' "${CMD[@]}"
-tmux new-session -d -s agentviz "$line--port $PORT > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
+printf '%s\n' "$line" > "$was"
+tmux new-session -d -s agentviz "$line > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
 for i in $(seq 1 40); do answers && { echo started; exit 0; }; sleep 0.25; done
 echo failed; tail -20 "$HOME/.agentbox/agentviz.log" 2>/dev/null
 REMOTE
@@ -880,9 +926,12 @@ viz_here() {  # $1: yes to open a browser. The browser page, from this computer'
   here_python
   local_port_open "$port" \
     && die "localhost:$port is in use here (another 'agentbox viz'?). Close it, or set AGENTVIZ_LOCAL_PORT."
+  local pats=() p args=()
+  read -ra pats <<< "$AGENTVIZ_ALLOW_HOSTS"
+  for p in "${pats[@]}"; do args+=(--allow-host "$p"); done
   # In the background so Ctrl-C reaches this script, whose exit stops the server (cleanup).
   # Its own banner is left out; its warnings still show.
-  python3 -B "$HERE/viz/server.py" --port "$port" > /dev/null &
+  python3 -B "$HERE/viz/server.py" --port "$port" "${args[@]}" > /dev/null &
   BG_PID=$!
   for i in $(seq 1 80); do viz_answers "$port" && break; kill -0 "$BG_PID" 2>/dev/null || break; sleep 0.25; done
   viz_answers "$port" || die "agentviz didn't start here (its message is above)."
@@ -939,7 +988,7 @@ cmd_viz() {
   fi
   case "$action" in
     stop)
-      if r "tmux kill-session -t agentviz 2>/dev/null"; then echo "agentviz stopped on the server."
+      if viz_stop; then echo "agentviz stopped on the server."
       else echo "agentviz wasn't running on the server."; fi
       return 0 ;;
     update)
@@ -1034,13 +1083,16 @@ cmd_pull() {
   echo "Pulled. To undo: bash $bk/rollback.sh"
   [ -z "$since" ] || echo "The project's home is still the server: work there, or 'agentbox home laptop' to work here instead."
   cat "$bk"/*.new-files 2>/dev/null | grep -E '(^|/)migrations?/' | sed 's/^/  new migration file: /' || true
-  if cat "$bk"/*.changed "$bk"/*.new-files 2>/dev/null | grep -qE '(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile\.lock|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Gemfile\.lock|go\.sum|Cargo\.lock)$'; then
+  if grep -qE '(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile\.lock|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Gemfile\.lock|go\.sum|Cargo\.lock)$' < <(cat "$bk"/*.changed "$bk"/*.new-files 2>/dev/null); then
     echo "  Dependency files changed: reinstall them here."
   fi
 }
 
 cmd_update() {
-  git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1 || die "this copy isn't a git checkout; reinstall agentbox to update it."
+  if ! git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
+    [ "$ON_SERVER" = no ] || die "this is the server's copy of agentbox: 'agentbox viz update', run from your laptop, sends it the laptop's."
+    die "this copy isn't a git checkout; reinstall agentbox to update it."
+  fi
   git -C "$HERE" pull --ff-only --quiet && echo "agentbox $(bash "$HERE/agentbox" version)"
   if [ -n "$AGENTBOX_HOST" ]; then echo "The server has its own copy: 'agentbox viz update' sends it this one."; fi
 }
@@ -1238,6 +1290,7 @@ cmd_vscode() {
     -*) die "unknown option $1 (agentbox vscode [NAME], or agentbox vscode tunnel [NAME])" ;;
   esac
   [ $# -le 1 ] || die "one name at most: agentbox vscode [NAME]"
+  laptop_only
   [ -n "$AGENTBOX_HOST" ] || die "no server is set (AGENTBOX_HOST). agentbox vscode connects VS Code on the computer you sit at to your server, so run it there. For VS Code in a browser on any computer: agentbox vscode tunnel."
   local cfg="$HOME/.ssh/config" name="${1:-agentbox}" u p
   if ssh_alias "$AGENTBOX_HOST" "$cfg"; then
@@ -1367,24 +1420,24 @@ STEPS
 }
 
 case "${1:-help}" in
-  init)    shift; cmd_init "$@" ;;
-  setup)   shift; cmd_setup "$@" ;;
-  push)    shift; cmd_push "$@" ;;
-  login)   shift; cmd_login "$@" ;;
-  start)   shift; cmd_start "$@" ;;
-  attach)  shift; cmd_attach "$@" ;;
-  status)  shift; cmd_status "$@" ;;
-  stop)    shift; cmd_stop "$@" ;;
-  tunnel)  shift; cmd_tunnel "$@" ;;
+  init)     shift; cmd_init "$@" ;;
+  setup)    shift; cmd_setup "$@" ;;
+  push)     shift; cmd_push "$@" ;;
+  login)    shift; cmd_login "$@" ;;
+  home)     shift; cmd_home "$@" ;;
+  start)    shift; cmd_start "$@" ;;
+  attach)   shift; cmd_attach "$@" ;;
+  status)   shift; cmd_status "$@" ;;
+  stop)     shift; cmd_stop "$@" ;;
   services) shift; cmd_services "$@" ;;
-  vscode)  shift; cmd_vscode "$@" ;;
-  viz)     shift; cmd_viz "$@" ;;
-  watch)   shift; cmd_watch "$@" ;;
-  pull)    shift; cmd_pull "$@" ;;
-  home)    shift; cmd_home "$@" ;;
-  ssh)     shift; laptop_only; rt "$@" ;;
-  update)  shift; cmd_update "$@" ;;
-  _open)   shift; open_url "$1" || open_elsewhere_hint "$1" "${2:-$AGENTVIZ_LOCAL_PORT}" ;;   # for tests
+  vscode)   shift; cmd_vscode "$@" ;;
+  viz)      shift; cmd_viz "$@" ;;
+  watch)    shift; cmd_watch "$@" ;;
+  tunnel)   shift; cmd_tunnel "$@" ;;
+  pull)     shift; cmd_pull "$@" ;;
+  ssh)      shift; laptop_only; rt "$@" ;;
+  update)   shift; cmd_update "$@" ;;
+  _open)    shift; open_url "$1" || open_elsewhere_hint "$1" "${2:-$AGENTVIZ_LOCAL_PORT}" ;;   # for tests
   version|--version) echo "$VERSION" ;;
   help|-h|--help) cmd_help ;;
   *) die "unknown command '$1' (try: agentbox help)" ;;

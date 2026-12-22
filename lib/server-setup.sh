@@ -86,8 +86,19 @@ fi
 echo "== Claude Code (the native installer; it keeps itself updated)"
 export PATH="$HOME/.local/bin:$PATH"
 command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
-grep -qs 'HOME/.local/bin' "$HOME/.bashrc" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
 claude --version
+
+# >>> path: ~/.local/bin (claude, agentbox, code) for every shell, also 'ssh server agentbox status'
+# and 'bash -lc ...'. Those read ~/.bashrc (login shells through ~/.profile), whose first lines
+# stop for any shell that isn't interactive, so the line goes at the very top.
+echo "== ~/.local/bin on the PATH, at the top of ~/.bashrc"
+path_line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac  # agentbox'
+if ! grep -qsxF "$path_line" "$HOME/.bashrc"; then
+  # Written back through the old file, so a symlinked ~/.bashrc (dotfiles) stays a symlink.
+  { printf '%s\n' "$path_line"; cat "$HOME/.bashrc" 2>/dev/null || true; } > "$HOME/.bashrc.agentbox-new"
+  cat "$HOME/.bashrc.agentbox-new" > "$HOME/.bashrc" && rm -f "$HOME/.bashrc.agentbox-new"
+fi
+# <<< path
 
 echo "== tmux: long scrollback"
 grep -qs 'history-limit' "$HOME/.tmux.conf" || echo 'set -g history-limit 50000' >> "$HOME/.tmux.conf"

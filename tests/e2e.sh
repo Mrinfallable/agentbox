@@ -251,7 +251,7 @@ check "running on the server"      on "python3 -c \"import urllib.request; asser
 grep -v '^AGENTVIZ_SOURCE=' "$P/.agentbox.conf" > "$W/conf" && cat "$W/conf" > "$P/.agentbox.conf"
 grep -v '^AGENTVIZ_REPO=' "$HOME/.config/agentbox/config" > "$W/conf" && cat "$W/conf" > "$HOME/.config/agentbox/config"
 check "with those lines gone, no note" bash -c "! '$AB' -C '$P' version 2>&1 | grep -q 'no longer needed'"
-check "status mentions it"         bash -c "'$AB' -C '$P' status | grep -q 'agentviz: running'"
+check "status mentions it"         bash -c "'$AB' -C '$P' status | grep -q '^dashboard: running'"
 pane() { on "tmux list-panes -t agentviz -F '#{pane_pid}'"; }
 P1="$(pane)"; ab viz update > "$W/viz-update2.out" 2>&1; P2="$(pane)"
 check "an update restarts a running dashboard, on the new copy" bash -c "[ -n '$P1' ] && [ -n '$P2' ] && [ '$P1' != '$P2' ]"

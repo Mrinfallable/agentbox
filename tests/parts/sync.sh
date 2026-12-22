@@ -116,7 +116,7 @@ if command -v script >/dev/null; then                  # attach needs a terminal
 fi
 sync_srv 'echo y | agentbox stop' > "$W/sync-srv-stop.out" 2>&1
 check "stop works there"               on "! tmux has-session -t proj 2>/dev/null"
-for c in push pull setup home login init ssh "tunnel 5173"; do
+for c in push pull setup "home server" login init ssh "tunnel 5173" vscode; do
   check "'agentbox $c' there says it's run from the laptop" \
     bash -c "$(declare -f sync_srv); NAME='$NAME' P='$P'; ! sync_srv 'agentbox $c' > '$W/sync-srv-${c%% *}.out' 2>&1 && grep -q \"'agentbox ${c%% *}' is run from your laptop\" '$W/sync-srv-${c%% *}.out'"
 done
