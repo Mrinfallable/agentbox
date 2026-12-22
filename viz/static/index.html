@@ -21,6 +21,11 @@
       <span class="brand-name">agentviz</span>
     </div>
 
+    <nav class="modes" id="modes" aria-label="Views">
+      <button type="button" class="modes__btn" id="mode-workflows" data-mode="workflows" aria-pressed="true">Workflows</button>
+      <button type="button" class="modes__btn" id="mode-agents" data-mode="agents" aria-pressed="false">Agents<span class="modes__n" id="mode-agents-n" hidden></span></button>
+    </nav>
+
     <label class="session-picker">
       <span class="visually-hidden">Session</span>
       <select id="session-select" aria-label="Session"></select>
@@ -137,6 +142,142 @@
       <div class="panel" id="dpanel-tools" role="tabpanel" aria-labelledby="dtab-tools" tabindex="0" hidden></div>
     </div>
   </aside>
+
+  <!-- The Agents view: Claude Code sessions in tmux on this machine, started, messaged and
+       ended from here, and the git changes in their folders. -->
+  <section class="ctl" id="ctl" aria-label="Agents" hidden>
+    <div class="ctl__side" id="ctl-side">
+      <div class="ctl__sidehead">
+        <h2 class="ctl__title">Sessions</h2>
+        <span class="ctl__count" id="ctl-count"></span>
+        <button type="button" class="btn btn--primary ctl__new" id="ctl-new">New agent</button>
+      </div>
+      <p class="ctl__note" id="ctl-note" hidden></p>
+      <div class="ctl__list" id="ctl-sessions" aria-label="Sessions"></div>
+      <div class="ctl__sidehead ctl__sidehead--sub">
+        <h2 class="ctl__title">Projects</h2>
+        <span class="ctl__count" id="ctl-fcount"></span>
+      </div>
+      <div class="ctl__list" id="ctl-folders" aria-label="Project folders"></div>
+      <p class="ctl__status" id="ctl-status" role="status"></p>
+    </div>
+
+    <div class="ctl__main" id="ctl-main">
+      <!-- nothing chosen -->
+      <div class="cpane cpane--empty" id="cp-empty">
+        <div class="empty">
+          <strong id="cp-empty-title">No agent sessions yet</strong>
+          <span id="cp-empty-text">Start Claude in one of your projects. It runs in a tmux session on this machine, with Remote Control on, so it keeps going when you close this page.</span>
+          <button type="button" class="btn btn--primary empty__action" id="cp-empty-new">New agent</button>
+        </div>
+      </div>
+
+      <!-- one session -->
+      <section class="cpane" id="cs" aria-labelledby="cs-title" hidden>
+        <header class="cpane__head">
+          <button type="button" class="cpane__back" id="cs-back">‹ Sessions and projects</button>
+          <div class="cpane__titlerow">
+            <h1 class="cpane__title" id="cs-title"></h1>
+            <span id="cs-chip"></span>
+            <div class="cpane__actions">
+              <button type="button" class="btn" id="cs-interrupt" title="Press Esc in Claude: it stops what it is doing and waits for you">Interrupt</button>
+              <button type="button" class="btn btn--danger" id="cs-end">End session</button>
+            </div>
+          </div>
+          <p class="cpane__sub" id="cs-sub"></p>
+          <p class="cpane__why" id="cs-why" hidden></p>
+          <div class="cpane__alert" id="cs-confirm" role="alertdialog" aria-labelledby="cs-confirm-text" hidden>
+            <span id="cs-confirm-text"></span>
+            <span class="cpane__alert-actions">
+              <button type="button" class="btn btn--danger" id="cs-confirm-yes">End it</button>
+              <button type="button" class="btn" id="cs-confirm-no">Keep it</button>
+            </span>
+          </div>
+          <div class="cpane__alert" id="cs-first" role="status" hidden></div>
+          <div class="cpane__alert" id="cs-alert" role="status" hidden></div>
+        </header>
+        <div class="tabs cpane__tabs" role="tablist" aria-label="Session" id="cs-tabs">
+          <button type="button" role="tab" class="tabs__tab" id="cs-tab-screen" data-tab="screen" aria-controls="cs-screen-panel" aria-selected="true">Screen</button>
+          <button type="button" role="tab" class="tabs__tab" id="cs-tab-changes" data-tab="changes" aria-controls="cs-changes-panel" aria-selected="false" tabindex="-1">Changes <span class="tabs__n" id="cs-tab-changes-n"></span></button>
+        </div>
+        <div class="cpane__body">
+          <div class="cpanel cpanel--screen" id="cs-screen-panel" role="tabpanel" aria-labelledby="cs-tab-screen">
+            <div class="screen" id="cs-screen" tabindex="0" aria-label="The session's screen, refreshed every 2 seconds"></div>
+            <div class="keys" id="cs-keys" role="group" aria-label="Keys to press in Claude's terminal">
+              <span class="keys__label" title="Press a key in Claude's terminal: to answer a question, or pick from a menu Claude shows">Keys</span>
+              <button type="button" class="key" data-key="Up" aria-label="Up arrow">↑</button>
+              <button type="button" class="key" data-key="Down" aria-label="Down arrow">↓</button>
+              <button type="button" class="key" data-key="Enter">Enter</button>
+              <button type="button" class="key" data-key="Escape">Esc</button>
+              <button type="button" class="key" data-key="BTab" title="Shift+Tab: cycles Claude's permission mode">⇧Tab</button>
+              <button type="button" class="key" data-key="1">1</button>
+              <button type="button" class="key" data-key="2">2</button>
+              <button type="button" class="key" data-key="3">3</button>
+            </div>
+            <form class="composer" id="cs-form" novalidate>
+              <label class="visually-hidden" for="cs-text">Message to Claude</label>
+              <textarea id="cs-text" class="composer__text" rows="3" placeholder="Message Claude…" spellcheck="true"></textarea>
+              <div class="composer__row">
+                <span class="composer__hint" id="cs-hint">Ctrl+Enter sends. Enter starts a new line.</span>
+                <button type="submit" class="btn btn--primary composer__send" id="cs-send">Send</button>
+              </div>
+            </form>
+          </div>
+          <div class="cpanel cpanel--changes" id="cs-changes-panel" role="tabpanel" aria-labelledby="cs-tab-changes" hidden></div>
+        </div>
+      </section>
+
+      <!-- one project folder -->
+      <section class="cpane" id="cf" aria-labelledby="cf-title" hidden>
+        <header class="cpane__head">
+          <button type="button" class="cpane__back" id="cf-back">‹ Sessions and projects</button>
+          <div class="cpane__titlerow">
+            <h1 class="cpane__title" id="cf-title"></h1>
+            <div class="cpane__actions">
+              <button type="button" class="btn btn--primary" id="cf-start">Start an agent here</button>
+            </div>
+          </div>
+          <p class="cpane__sub" id="cf-sub"></p>
+          <div class="cpane__sessions" id="cf-sessions" aria-label="Sessions in this folder"></div>
+        </header>
+        <div class="cpane__body">
+          <div class="cpanel cpanel--changes" id="cf-changes"></div>
+        </div>
+      </section>
+
+      <!-- a new agent -->
+      <section class="cpane" id="cn" aria-labelledby="cn-title" hidden>
+        <header class="cpane__head">
+          <button type="button" class="cpane__back" id="cn-back">‹ Sessions and projects</button>
+          <div class="cpane__titlerow"><h1 class="cpane__title" id="cn-title">Start an agent</h1></div>
+          <p class="cpane__sub">Claude starts in a tmux session on this machine with Remote Control on, the same as <code>agentbox start</code>. It keeps running when you close this page, and shows up in claude.ai/code and the Claude app too.</p>
+        </header>
+        <div class="cpane__body cpane__body--form">
+          <form class="newform" id="cn-form" novalidate>
+            <label class="field">
+              <span class="field__label">Folder</span>
+              <select id="cn-folder" class="field__input" required></select>
+              <span class="field__help" id="cn-folder-help">Projects agentbox pushed, folders of running sessions, and where Claude ran lately.</span>
+            </label>
+            <label class="field">
+              <span class="field__label">Session name <span class="field__opt">(optional)</span></span>
+              <input id="cn-name" class="field__input" type="text" maxlength="40" autocomplete="off" spellcheck="false">
+              <span class="field__help">Letters, digits, "-" and "_". Left empty, it is <span id="cn-name-default">agent-1</span>.</span>
+            </label>
+            <label class="field">
+              <span class="field__label">First message <span class="field__opt">(optional)</span></span>
+              <textarea id="cn-message" class="field__input field__input--text" rows="6" placeholder="What should Claude do?"></textarea>
+              <span class="field__help">Typed in once Claude shows its message box. If it doesn't within <span id="cn-wait">2 minutes</span> (a question on the screen, say), it is not sent, and you can send it yourself.</span>
+            </label>
+            <div class="newform__row">
+              <button type="submit" class="btn btn--primary btn--lg" id="cn-start">Start</button>
+              <span class="newform__err" id="cn-err" role="alert"></span>
+            </div>
+          </form>
+        </div>
+      </section>
+    </div>
+  </section>
 </div>
 
 <div class="tooltip" id="tooltip" role="tooltip" hidden></div>

@@ -517,6 +517,11 @@
     if (S.open) p.set('agent', S.open);
     p.set('view', S.view);
     p.set('all', S.all ? '1' : '0');
+    if (Ctl.on) {
+      p.set('mode', 'agents');
+      if (Ctl.sel) p.set('ctl', Ctl.selParam());
+      if (Ctl.tab === 'changes') p.set('ctab', 'changes');
+    }
     const next = '?' + p.toString();
     if (location.search !== next) history.replaceState(null, '', next);
   }
@@ -791,7 +796,7 @@
           ['Tools', Fmt.int(agents.reduce((n, a) => n + (a.tools || 0), 0))],
           ['Output', Fmt.tokens(agents.reduce((n, a) => n + (a.out_tokens || 0), 0)), 'output tokens'],
         ]);
-        document.title = (S.data.totals && S.data.totals.running ? '(' + S.data.totals.running + ') ' : '') + 'Background agents · agentviz';
+        if (!Ctl.on) document.title = (S.data.totals && S.data.totals.running ? '(' + S.data.totals.running + ') ' : '') + 'Background agents · agentviz';
         return;
       }
       setText(title, run.name);
@@ -810,7 +815,7 @@
         ['Tools', Fmt.int(run.tools)],
         ['Output', Fmt.tokens(run.out_tokens), Fmt.int(run.out_tokens) + ' output tokens'],
       ]);
-      document.title = (S.data.totals && S.data.totals.running ? '(' + S.data.totals.running + ') ' : '') + run.name + ' · agentviz';
+      if (!Ctl.on) document.title = (S.data.totals && S.data.totals.running ? '(' + S.data.totals.running + ') ' : '') + run.name + ' · agentviz';
     },
     /** This run's own agents by state, glyph and number: the top bar counts every run. */
     counts(agents) {
@@ -2101,6 +2106,735 @@
   }
 
   // ════════════════════════════════════════════════════════════════════════
+  // Agents: Claude Code sessions in tmux on this machine (control.py on the server).
+  // Start one in a project folder, read its screen, send it a message, press Esc or a
+  // key, end it, and look at the git changes in its folder. Every POST carries the
+  // dashboard's token, read once from /api/token.
+  // ════════════════════════════════════════════════════════════════════════
+  const STATUS = {
+    working: { state: 'running', word: 'Working', help: 'Claude is working: its screen says "esc to interrupt".' },
+    ready: { state: 'done', word: 'Ready', help: 'Claude shows its message box: it is waiting for you.' },
+    starting: { state: 'running', word: 'Starting', help: 'Claude is starting up.' },
+    question: { state: 'stopped', word: 'Needs a look', help: 'Claude shows something other than its message box, such as a question or a menu. Look at its screen: the keys under it can answer.' },
+    shell: { state: 'ended', word: 'No Claude', help: 'Claude is not running in this session; it has a shell.' },
+  };
+  const statusOf = (s) => STATUS[s && s.status] || STATUS.shell;
+  const RULE_LINE = /^\s*[╭╰┌└]?─{8,}[╮╯┐┘]?\s*$/;
+  const NAME_OK = /^[A-Za-z0-9_-]{1,40}$/;
+  const CHANGE_WORD = { modified: 'modified', added: 'new', untracked: 'new', deleted: 'deleted', renamed: 'renamed', copied: 'copied', conflict: 'conflict' };
+  const CHANGE_MARK = { modified: 'M', added: 'A', untracked: 'N', deleted: 'D', renamed: 'R', copied: 'C', conflict: 'U' };
+
+  const CtlApi = {
+    token: null,
+    async get(path, params) {
+      return (await getJSON('api/control/' + path + (params ? '?' + q(params) : ''))).data;
+    },
+    async post(path, body) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!this.token || attempt) this.token = (await getJSON('api/token')).data.token;
+        let res;
+        try {
+          res = await fetch('api/control/' + path, {
+            method: 'POST', cache: 'no-store', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-Agentbox-Token': this.token },
+            body: JSON.stringify(body),
+          });
+        } catch (e) {
+          throw new HttpError(0, 'The dashboard is not answering');
+        }
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
+        // a token from before the dashboard made a new one: read it again, once
+        if (res.status === 403 && !attempt && data && /token/.test(data.error || '')) continue;
+        if (!res.ok) throw new HttpError(res.status, (data && data.error) || ('HTTP ' + res.status));
+        return data || {};
+      }
+      throw new HttpError(403, 'The dashboard refused the token');
+    },
+  };
+
+  /** "~/work/shop" for a path under the home folder. */
+  function tildePath(p) {
+    const home = Ctl.folders && Ctl.folders.home;
+    const s = String(p || '');
+    if (home && home !== '/' && (s === home || s.startsWith(home + '/'))) return '~' + s.slice(home.length);
+    return s;
+  }
+
+  /** The changes in one folder: git status, the --stat, and a file's diff. */
+  const Changes = {
+    st: new Map(),       // folder -> {data, error, at, busy, file, diff, diffError, diffBusy, diffFor}
+    get(folder) {
+      if (!this.st.has(folder)) this.st.set(folder, { data: null, error: '', at: 0, busy: false, file: null, diff: null, diffError: '', diffBusy: false, diffFor: null });
+      return this.st.get(folder);
+    },
+    async load(folder) {
+      const c = this.get(folder);
+      if (c.busy) return;
+      c.busy = true;
+      Ctl.renderMain();
+      try {
+        c.data = await CtlApi.get('changes', { folder });
+        c.error = '';
+      } catch (e) {
+        c.error = e.message;
+      } finally {
+        c.busy = false;
+        c.at = nowMs();
+      }
+      const files = (c.data && c.data.files) || [];
+      if (c.file && !files.some((f) => f.path === c.file)) { c.file = null; c.diff = null; }
+      if (!c.file && files.length) c.file = files[0].path;
+      if (c.file) await this.loadDiff(folder, c.file, true);
+      Ctl.renderMain();
+    },
+    async loadDiff(folder, path, quiet) {
+      const c = this.get(folder);
+      c.file = path;
+      if (!quiet) { c.diffBusy = true; Ctl.renderMain(); }
+      const gen = (c.diffGen = (c.diffGen || 0) + 1);
+      try {
+        const d = await CtlApi.get('diff', { folder, path });
+        if (gen !== c.diffGen) return;
+        c.diff = d; c.diffError = ''; c.diffFor = path;
+      } catch (e) {
+        if (gen !== c.diffGen) return;
+        c.diff = null; c.diffError = e.message; c.diffFor = path;
+      } finally {
+        if (gen === c.diffGen) c.diffBusy = false;
+      }
+      Ctl.renderMain();
+    },
+    /** Fill `root` (a pane's changes panel) for `folder`; built once, then updated. */
+    render(root, folder) {
+      if (!root._built) {
+        root._bar = h('div', { class: 'changes__bar' });
+        root._sum = h('span', { class: 'changes__sum' });
+        root._refresh = h('button', { type: 'button', class: 'btn', text: 'Refresh', on: { click: () => this.load(root._folder) } });
+        root._bar.append(root._sum, root._refresh);
+        root._note = h('p', { class: 'changes__note' });
+        root._files = h('ul', { class: 'changes__files', 'aria-label': 'Changed files' });
+        root._diffHead = h('div', { class: 'changes__diffhead' });
+        root._diffNote = h('p', { class: 'changes__diffnote' });
+        root._diff = h('div', { class: 'diff', tabindex: '0', 'aria-label': 'Diff' });
+        root._right = h('div', { class: 'changes__right' }, [root._diffHead, root._diffNote, root._diff]);
+        root._grid = h('div', { class: 'changes__grid' }, [root._files, root._right]);
+        root.replaceChildren(h('div', { class: 'changes' }, [root._bar, root._note, root._grid]));
+        root._files.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-path]');
+          if (b) this.loadDiff(root._folder, b.dataset.path);
+        });
+        root._built = true;
+      }
+      root._folder = folder;
+      const c = this.get(folder);
+      const d = c.data && c.data.folder === folder ? c.data : null;
+      root._refresh.disabled = c.busy;
+      setText(root._refresh, c.busy ? 'Reading…' : 'Refresh');
+      const files = (d && d.files) || [];
+      if (!d) {
+        setText(root._sum, c.error ? '' : 'Reading the changes…');
+      } else if (!d.repo) {
+        setText(root._sum, '');
+      } else {
+        const add = files.reduce((n, f) => n + (f.add || 0), 0), rm = files.reduce((n, f) => n + (f.rm || 0), 0);
+        setText(root._sum, (d.branch ? d.branch + ' · ' : '') + (files.length ? Fmt.plural(files.length, 'changed file') + ' · +' + Fmt.int(add) + ' −' + Fmt.int(rm) : 'No changes since the last commit') + (d.more ? ' (the first ' + Fmt.int(files.length) + ' shown)' : ''));
+        setAttr(root._sum, 'title', d.repo ? 'Changes in ' + d.repo + ' against ' + d.base + ', with new files git does not track yet' : null);
+      }
+      const note = c.error ? 'Could not read the changes: ' + c.error : d && !d.repo ? d.error : '';
+      setText(root._note, note);
+      setHidden(root._note, !note);
+      setHidden(root._grid, !d || !d.repo || !files.length);
+      if (!d || !d.repo || !files.length) return;
+      reconcile(root._files, files, (f) => f.path, (f) => {
+        const li = h('li');
+        li._b = h('button', { type: 'button', class: 'chg', 'data-path': f.path });
+        li._mark = h('span', { class: 'chg__mark' });
+        li._dir = h('span', { class: 'chg__dir' });
+        li._base = h('span', { class: 'chg__base' });
+        li._n = h('span', { class: 'chg__n' });
+        li._b.append(li._mark, h('span', { class: 'chg__path' }, [li._dir, li._base]), li._n);
+        li.append(li._b);
+        return li;
+      }, (li, f) => {
+        const i = f.path.lastIndexOf('/');
+        setText(li._dir, i >= 0 ? f.path.slice(0, i + 1) : '');
+        setText(li._base, i >= 0 ? f.path.slice(i + 1) : f.path);
+        setText(li._mark, CHANGE_MARK[f.kind] || 'M');
+        li._mark.className = 'chg__mark chg__mark--' + f.kind;
+        setText(li._n, f.binary ? 'binary' : f.add == null ? '' : '+' + Fmt.int(f.add) + (f.approx ? '+' : '') + ' −' + Fmt.int(f.rm));
+        setAttr(li._b, 'title', f.path + ' · ' + (CHANGE_WORD[f.kind] || f.kind) + (f.orig ? ' (from ' + f.orig + ')' : ''));
+        setAttr(li._b, 'aria-current', c.file === f.path ? 'true' : null);
+        setAttr(li._b, 'aria-label', f.path + ', ' + (CHANGE_WORD[f.kind] || f.kind) + (f.add != null ? ', ' + f.add + ' lines added, ' + f.rm + ' removed' : ''));
+      });
+      const f = files.find((x) => x.path === c.file);
+      setText(root._diffHead, f ? f.path + ' · ' + (CHANGE_WORD[f.kind] || f.kind) + (f.orig ? ' from ' + f.orig : '') : '');
+      const dd = c.diff && c.diffFor === c.file ? c.diff : null;
+      const dnote = c.diffBusy ? 'Reading the diff…' : c.diffError && c.diffFor === c.file ? 'Could not read the diff: ' + c.diffError
+        : dd && dd.truncated ? 'Only the first ' + Math.round(dd.cap / 1024) + ' KB of this diff is shown: the rest is cut.' : '';
+      setText(root._diffNote, dnote);
+      setHidden(root._diffNote, !dnote);
+      setClass(root._diffNote, 'is-warn', !!(dd && dd.truncated) && !c.diffBusy);
+      const text = dd ? dd.text : '';
+      if (root._diff._text !== text) {
+        root._diff._text = text;
+        const frag = document.createDocumentFragment();
+        for (const line of text.replace(/\n$/, '').split('\n')) {
+          let cls = 'diff__line';
+          if (/^(diff --git|index |--- |\+\+\+ |new file mode|deleted file mode|similarity index|rename (from|to)|old mode|new mode|Binary files)/.test(line)) cls += ' diff__line--meta';
+          else if (line.startsWith('@@')) cls += ' diff__line--hunk';
+          else if (line.startsWith('+')) cls += ' diff__line--add';
+          else if (line.startsWith('-')) cls += ' diff__line--rm';
+          frag.append(h('div', { class: cls, text: line || ' ' }));
+        }
+        root._diff.replaceChildren(frag);
+        root._diff.scrollTop = 0;
+      }
+    },
+  };
+
+  const Ctl = {
+    on: false,
+    data: null,          // /api/control/sessions
+    folders: null,       // /api/control/folders
+    sel: null,           // {kind: 'session' | 'folder' | 'new', id}
+    tab: 'screen',
+    screen: null,        // the open session's /api/control/screen
+    drafts: new Map(),   // session -> unsent text in its message box
+    say: null,           // {name, text, tone, action, until}
+    flash: '',           // a note for the empty pane ("agent-2 ended.")
+    newFolder: null,
+    confirmEnd: null,
+    lastOk: 0, failing: false, error: '',
+    timer: null, inflight: false, queued: false, ticks: 0,
+
+    init() {
+      const sel = params.get('ctl') || '';
+      if (sel === 'new') this.sel = { kind: 'new', id: null };
+      else if (sel.startsWith('s:')) this.sel = { kind: 'session', id: sel.slice(2) };
+      else if (sel.startsWith('f:')) this.sel = { kind: 'folder', id: sel.slice(2) };
+      if (params.get('ctab') === 'changes') this.tab = 'changes';
+      for (const b of document.querySelectorAll('#modes [data-mode]')) b.addEventListener('click', () => this.setMode(b.dataset.mode));
+      $('ctl-new').addEventListener('click', () => this.openNew(null));
+      $('cp-empty-new').addEventListener('click', () => this.openNew(null));
+      for (const id of ['cs-back', 'cf-back', 'cn-back']) $(id).addEventListener('click', () => this.select(null));
+      $('ctl-sessions').addEventListener('click', (e) => { const b = e.target.closest('[data-session]'); if (b) this.select({ kind: 'session', id: b.dataset.session }, true); });
+      $('ctl-folders').addEventListener('click', (e) => { const b = e.target.closest('[data-folder]'); if (b) this.select({ kind: 'folder', id: b.dataset.folder }, true); });
+      const tabs = $('cs-tabs');
+      tabs.addEventListener('click', (e) => { const t = e.target.closest('[role=tab]'); if (t) this.setTab(t.dataset.tab); });
+      tabs.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        this.setTab(this.tab === 'screen' ? 'changes' : 'screen');
+        $('cs-tab-' + this.tab).focus();
+        e.preventDefault();
+      });
+      $('cs-form').addEventListener('submit', (e) => { e.preventDefault(); this.send(false); });
+      $('cs-text').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.send(false); }
+      });
+      $('cs-text').addEventListener('input', () => { if (this.sel && this.sel.kind === 'session') this.drafts.set(this.sel.id, $('cs-text').value); });
+      $('cs-keys').addEventListener('click', (e) => { const b = e.target.closest('[data-key]'); if (b) this.act('key', { key: b.dataset.key }, 'Pressed ' + b.textContent + '.'); });
+      $('cs-interrupt').addEventListener('click', () => this.act('interrupt', {}, 'Pressed Esc: Claude stops what it is doing and waits for you.'));
+      $('cs-end').addEventListener('click', () => { this.confirmEnd = this.sel && this.sel.id; this.renderMain(); $('cs-confirm-no').focus(); });
+      $('cs-confirm-no').addEventListener('click', () => { this.confirmEnd = null; this.renderMain(); $('cs-end').focus(); });
+      $('cs-confirm-yes').addEventListener('click', () => this.end());
+      $('cf-start').addEventListener('click', () => this.openNew(this.sel && this.sel.id));
+      $('cn-form').addEventListener('submit', (e) => { e.preventDefault(); this.start(); });
+      $('cn-name').addEventListener('input', () => setText($('cn-err'), ''));
+      this.setMode(params.get('mode') === 'agents' ? 'agents' : 'workflows', true);
+    },
+
+    setMode(mode, first) {
+      const on = mode === 'agents';
+      if (on === this.on && !first) return;
+      this.on = on;
+      setClass($('app'), 'is-agents', on);
+      setHidden($('ctl'), !on);
+      for (const b of document.querySelectorAll('#modes [data-mode]')) setAttr(b, 'aria-pressed', b.dataset.mode === mode ? 'true' : 'false');
+      Tooltip.hide();
+      if (on) {
+        document.title = 'Agents · agentviz';
+        this.render();
+        this.loadFolders();
+      } else if (!first) {
+        document.title = 'agentviz';
+        render();
+      }
+      this.poll(true);                // every 2 s here, every 15 s for the count otherwise
+      if (!first) writeURL();
+    },
+
+    selParam() {
+      if (!this.sel) return null;
+      return this.sel.kind === 'new' ? 'new' : (this.sel.kind === 'session' ? 's:' : 'f:') + this.sel.id;
+    },
+    session(name) { return ((this.data && this.data.sessions) || []).find((s) => s.name === name) || null; },
+    selSession() { return this.sel && this.sel.kind === 'session' ? this.session(this.sel.id) : null; },
+
+    select(sel, user) {
+      const was = this.sel;
+      if (was && was.kind === 'session') this.drafts.set(was.id, $('cs-text').value);
+      this.sel = sel;
+      this.confirmEnd = null;
+      if (!sel || !was || sel.kind !== was.kind || sel.id !== was.id) {
+        this.screen = null;
+        if (sel && sel.kind === 'session') $('cs-text').value = this.drafts.get(sel.id) || '';
+      }
+      if (sel && sel.kind === 'folder') Changes.load(sel.id);
+      if (sel && sel.kind === 'session' && this.tab === 'changes') { const s = this.session(sel.id); if (s) Changes.load(s.folder); }
+      this.render();
+      writeURL();
+      if (sel && sel.kind === 'session') this.poll(true);
+      if (user && PHONE.matches) window.scrollTo(0, 0);
+    },
+
+    setTab(tab) {
+      if (this.tab === tab) return;
+      this.tab = tab;
+      const s = this.selSession();
+      if (tab === 'changes' && s) Changes.load(s.folder);
+      if (tab === 'screen') this.poll(true);
+      this.renderMain();
+      writeURL();
+    },
+
+    openNew(folder) {
+      this.newFolder = folder;
+      this.select({ kind: 'new', id: null }, true);
+      this.loadFolders().then(() => this.renderNew(true));
+      setText($('cn-err'), '');
+      $('cn-folder').focus();
+    },
+
+    async loadFolders() {
+      try {
+        this.folders = await CtlApi.get('folders');
+      } catch (e) {
+        if (!this.folders) this.folders = { folders: [], home: '', next_name: 'agent-1', tmux: true, controls: true, error: e.message };
+      }
+      this.render();
+    },
+
+    async loadScreen() {
+      const name = this.sel && this.sel.id;
+      try {
+        const d = await CtlApi.get('screen', { name });
+        if (this.sel && this.sel.id === name) this.screen = d;
+      } catch (e) {
+        if (e.status === 404) this.screen = null;
+      }
+    },
+
+    /** The sessions every 2 s while the view is open (and the screen of the open one);
+     *  every 15 s otherwise, for the count on the Agents button. */
+    async poll(now) {
+      if (now) { clearTimeout(this.timer); this.timer = null; }
+      if (FIXTURE) { this.failing = true; this.error = 'the Agents view needs a running dashboard (not ?fixture=1)'; this.render(); return; }
+      if (this.inflight) { this.queued = true; return; }
+      if (document.hidden) return;                  // visibilitychange polls again
+      clearTimeout(this.timer); this.timer = null;
+      this.inflight = true;
+      try {
+        this.data = await CtlApi.get('sessions');
+        this.lastOk = nowMs(); this.failing = false; this.error = '';
+        const s = this.selSession();
+        if (this.on && s && this.tab === 'screen') await this.loadScreen();
+        if (this.on && (!this.folders || this.ticks % 15 === 14)) await this.loadFolders();
+      } catch (e) {
+        this.failing = true; this.error = e.message;
+      } finally {
+        this.inflight = false;
+      }
+      this.ticks++;
+      this.render();
+      if (this.queued) { this.queued = false; return this.poll(true); }
+      this.timer = setTimeout(() => this.poll(), this.on ? (this.failing ? SLOW : FAST) : 15000);
+    },
+
+    // ── actions ──
+    async act(path, body, done) {
+      const s = this.selSession();
+      if (!s) return;
+      try {
+        await CtlApi.post(path, Object.assign({ name: s.name }, body));
+        this.tell(s.name, done, 'ok');
+      } catch (e) {
+        this.tell(s.name, e.message, 'error');
+      }
+      setTimeout(() => this.poll(true), 400);
+    },
+
+    tell(name, text, tone, action) {
+      this.say = { name, text, tone, action: action || null, until: tone === 'ok' ? nowMs() + 6000 : 0 };
+      if (tone === 'ok') announce(text);
+      this.renderMain();
+    },
+
+    async send(force) {
+      const s = this.selSession();
+      const box = $('cs-text');
+      const text = box.value;
+      if (!s || !text.trim() || this._sending) return;
+      this._sending = true;
+      this.renderMain();
+      try {
+        await CtlApi.post('send', { name: s.name, text, force: !!force });
+        if (box.value === text) box.value = '';
+        this.drafts.delete(s.name);
+        this.tell(s.name, 'Sent.', 'ok');
+      } catch (e) {
+        const box409 = e.status === 409 && /message box/.test(e.message);
+        this.tell(s.name, e.message, 'error', box409 ? { label: 'Send anyway', run: () => this.send(true) } : null);
+      } finally {
+        this._sending = false;
+      }
+      this.renderMain();
+      setTimeout(() => this.poll(true), 500);
+    },
+
+    async end() {
+      const s = this.selSession();
+      if (!s) return;
+      try {
+        await CtlApi.post('end', { name: s.name });
+        this.flash = 'Ended session “' + s.name + '”. Its files stay as they are.';
+        announce(this.flash);
+        this.drafts.delete(s.name);
+        this.select(null);
+      } catch (e) {
+        this.confirmEnd = null;
+        this.tell(s.name, e.message, 'error');
+      }
+      this.poll(true);
+    },
+
+    async start() {
+      const folder = $('cn-folder').value;
+      const name = $('cn-name').value.trim();
+      const message = $('cn-message').value;
+      if (!folder) { setText($('cn-err'), 'Choose a folder.'); return; }
+      if (name && !NAME_OK.test(name)) { setText($('cn-err'), 'A session name is 1 to 40 letters, digits, "-" or "_".'); $('cn-name').focus(); return; }
+      const btn = $('cn-start');
+      btn.disabled = true;
+      setText(btn, 'Starting…');
+      setText($('cn-err'), '');
+      try {
+        const r = await CtlApi.post('start', { folder, name: name || null, message: message.trim() ? message : null });
+        $('cn-name').value = ''; $('cn-message').value = '';
+        this.tab = 'screen';
+        this.select({ kind: 'session', id: r.name });
+        this.tell(r.name, 'Started “' + r.name + '” in ' + tildePath(r.folder) + '.', 'ok');
+        this.loadFolders();
+      } catch (e) {
+        setText($('cn-err'), e.message);
+      } finally {
+        btn.disabled = false;
+        setText(btn, 'Start');
+      }
+    },
+
+    // ── rendering ──
+    render() {
+      this.renderBadge();
+      if (!this.on) return;
+      this.renderSide();
+      this.renderMain();
+    },
+
+    renderBadge() {
+      const list = (this.data && this.data.sessions) || [];
+      const agents = list.filter((s) => s.claude);
+      const working = agents.filter((s) => s.status === 'working').length;
+      const n = $('mode-agents-n');
+      setText(n, agents.length ? String(agents.length) : '');
+      setHidden(n, !agents.length);
+      setClass(n, 'is-working', working > 0);
+      setAttr($('mode-agents'), 'title', this.data ? Fmt.plural(agents.length, 'agent session') + (working ? ', ' + working + ' working' : '') + ' on this machine' : 'Start and steer Claude Code sessions on this machine');
+    },
+
+    renderSide() {
+      const d = this.data;
+      const f = this.folders;
+      const ctlOff = f && f.controls === false;
+      const noTmux = (d && d.tmux === false) || (f && f.tmux === false);
+      const note = FIXTURE ? 'The Agents view needs a running dashboard: it is off in the fixture.'
+        : noTmux ? 'tmux is not installed on this computer, so agent sessions can’t be started or listed here.'
+          : ctlOff ? 'This dashboard can watch but not act: ' + (f.controls_error || 'it has no token') + '.' : '';
+      setText($('ctl-note'), note);
+      setHidden($('ctl-note'), !note);
+      $('ctl-new').disabled = !!(noTmux || ctlOff || FIXTURE);
+      const list = (d && d.sessions) || [];
+      setText($('ctl-count'), d ? String(list.length) : '');
+      const box = $('ctl-sessions');
+      reconcile(box, list, (s) => s.name, (s) => {
+        const b = h('button', { type: 'button', class: 'sess', 'data-session': s.name });
+        b._name = h('span', { class: 'sess__name' });
+        b._chip = h('span');
+        b._folder = h('span', { class: 'sess__folder' });
+        b._meta = h('span', { class: 'sess__meta' });
+        b.append(h('span', { class: 'sess__top' }, [b._name, b._chip]), b._folder, b._meta);
+        return b;
+      }, (b, s) => {
+        const st = statusOf(s);
+        setText(b._name, s.name);
+        setChip(b._chip, st.state, st.word);
+        setAttr(b._chip, 'title', st.help);
+        setText(b._folder, Fmt.tailPath(tildePath(s.folder), 44));
+        setAttr(b._folder, 'title', s.folder);
+        const bits = ['started ' + Fmt.when(s.created)];
+        if (s.attached) bits.push('open in a terminal');
+        if (s.first_message && s.first_message.state === 'waiting') bits.push('first message waiting');
+        if (s.first_message && s.first_message.state === 'not-sent') bits.push('first message not sent');
+        setText(b._meta, bits.join(' · '));
+        setAttr(b, 'aria-current', this.sel && this.sel.kind === 'session' && this.sel.id === s.name ? 'true' : null);
+      });
+      if (d && !list.length) {
+        if (!box._empty) box.append(box._empty = h('p', { class: 'ctl__empty' }));
+        setText(box._empty, noTmux ? 'No tmux here.' : 'No sessions yet. “New agent” starts one.');
+      } else if (box._empty) { box._empty.remove(); box._empty = null; }
+
+      const folders = (f && f.folders) || [];
+      setText($('ctl-fcount'), f ? String(folders.length) : '');
+      const fb = $('ctl-folders');
+      const here = new Map();
+      for (const s of list) here.set(s.folder, (here.get(s.folder) || 0) + 1);
+      reconcile(fb, folders, (x) => x.path, (x) => {
+        const b = h('button', { type: 'button', class: 'proj', 'data-folder': x.path });
+        b._name = h('span', { class: 'proj__name' });
+        b._path = h('span', { class: 'proj__path' });
+        b._meta = h('span', { class: 'proj__meta' });
+        b.append(b._name, b._path, b._meta);
+        return b;
+      }, (b, x) => {
+        setText(b._name, x.name);
+        setText(b._path, Fmt.tailPath(tildePath(x.path), 44));
+        setAttr(b, 'title', x.path);
+        const n = here.get(x.path) || 0;
+        const bits = [];
+        if (x.sources.includes('project')) bits.push('pushed by agentbox');
+        if (n) bits.push(Fmt.plural(n, 'session') + ' here');
+        else if (x.sources.includes('recent')) bits.push('Claude ran here lately');
+        if (!x.git) bits.push('not a git repository');
+        setText(b._meta, bits.join(' · '));
+        setAttr(b, 'aria-current', this.sel && this.sel.kind === 'folder' && this.sel.id === x.path ? 'true' : null);
+      });
+      if (f && !folders.length) {
+        if (!fb._empty) fb.append(fb._empty = h('p', { class: 'ctl__empty' }));
+        setText(fb._empty, 'No project folders yet: agentbox push adds them, and so does running Claude in a folder.');
+      } else if (fb._empty) { fb._empty.remove(); fb._empty = null; }
+
+      this.renderStatus();
+    },
+
+    renderStatus() {
+      const d = this.data;
+      const st = $('ctl-status');
+      setClass(st, 'is-error', this.failing);
+      setText(st, this.failing ? (this.error || 'The dashboard is not answering') + '. Retrying every 10 s.'
+        : this.lastOk ? 'Updated ' + Fmt.ago((nowMs() - this.lastOk) / 1000) + (d && d.hidden ? ' · ' + Fmt.plural(d.hidden, 'other tmux session') + ' (the dashboard, services) not shown' : '') : 'Reading the sessions…');
+    },
+
+    /** Once a second: the "updated" line, and a passing note that has had its time. */
+    tick() {
+      if (!this.on) return;
+      this.renderStatus();
+      if (this.say && this.say.until && this.say.until <= nowMs() && !$('cs-alert').hidden) this.renderMain();
+    },
+
+    renderMain() {
+      if (!this.on) return;
+      let sel = this.sel;
+      const s = this.selSession();
+      // a session that is gone (ended elsewhere): back to the empty pane, saying so
+      if (sel && sel.kind === 'session' && !s && this.data) {
+        this.flash = 'Session “' + sel.id + '” is not running any more.';
+        this.sel = sel = null;
+        writeURL();
+      }
+      if (sel && sel.kind === 'folder' && this.folders && !this.folders.folders.some((x) => x.path === sel.id)) {
+        this.sel = sel = null;
+        writeURL();
+      }
+      setClass($('ctl'), 'is-detail', !!sel);
+      setHidden($('cp-empty'), !!sel);
+      setHidden($('cs'), !(sel && sel.kind === 'session'));
+      setHidden($('cf'), !(sel && sel.kind === 'folder'));
+      setHidden($('cn'), !(sel && sel.kind === 'new'));
+      if (!sel) this.renderEmpty();
+      else if (sel.kind === 'session') this.renderSession(s);
+      else if (sel.kind === 'folder') this.renderFolder(sel.id);
+      else this.renderNew(false);
+      for (const b of document.querySelectorAll('#ctl-sessions [data-session]')) setAttr(b, 'aria-current', sel && sel.kind === 'session' && sel.id === b.dataset.session ? 'true' : null);
+      for (const b of document.querySelectorAll('#ctl-folders [data-folder]')) setAttr(b, 'aria-current', sel && sel.kind === 'folder' && sel.id === b.dataset.folder ? 'true' : null);
+    },
+
+    renderEmpty() {
+      const n = ((this.data && this.data.sessions) || []).length;
+      setText($('cp-empty-title'), this.flash || (n ? 'Pick a session' : 'No agent sessions yet'));
+      setText($('cp-empty-text'), n ? 'Choose a session on the left to see its screen and send it messages, or a project to see its changes.'
+        : 'Start Claude in one of your projects. It runs in a tmux session on this machine, with Remote Control on, so it keeps going when you close this page.');
+      $('cp-empty-new').disabled = $('ctl-new').disabled;
+    },
+
+    renderSession(s) {
+      if (!s) {                       // the first answer hasn't come yet
+        setText($('cs-title'), this.sel.id);
+        clearChip($('cs-chip'));
+        setText($('cs-sub'), this.failing ? 'Cannot reach the dashboard: ' + this.error : 'Reading the session…');
+        for (const id of ['cs-why', 'cs-confirm', 'cs-first', 'cs-alert']) setHidden($(id), true);
+        for (const b of $('cs').querySelectorAll('button:not(.cpane__back), textarea')) b.disabled = true;
+        return;
+      }
+      for (const b of $('cs').querySelectorAll('.cpane__actions button, [role=tab]')) b.disabled = false;
+      const st = statusOf(s);
+      setText($('cs-title'), s.name);
+      setChip($('cs-chip'), st.state, st.word);
+      setAttr($('cs-chip'), 'title', st.help);
+      const sub = [tildePath(s.folder), 'started ' + Fmt.when(s.created)];
+      if (s.attached) sub.push('also open in a terminal');
+      setText($('cs-sub'), sub.join(' · '));
+      setAttr($('cs-sub'), 'title', s.folder);
+      const why = s.status === 'question' ? 'Claude is showing a question or a menu, not its message box. Answer it with the keys under the screen, or in claude.ai/code.'
+        : s.status === 'shell' ? 'Claude has exited here, leaving a shell. To run it again, end this session and start a new agent in the same folder.' : '';
+      setText($('cs-why'), why);
+      setHidden($('cs-why'), !why);
+      setTone($('cs-why'), s.status === 'question' ? 'amber' : 'ended');
+      const off = !s.claude;
+      $('cs-interrupt').disabled = off;
+      for (const k of $('cs-keys').querySelectorAll('button')) k.disabled = off;
+      $('cs-send').disabled = off || !!this._sending;
+      setText($('cs-send'), this._sending ? 'Sending…' : 'Send');
+      $('cs-text').disabled = off;
+      setText($('cs-hint'), off ? 'Claude is not running in this session, so there is nothing to send to.' : 'Ctrl+Enter sends. Enter starts a new line.');
+      // confirm before ending
+      const confirming = this.confirmEnd === s.name;
+      setHidden($('cs-confirm'), !confirming);
+      setText($('cs-confirm-text'), 'End session “' + s.name + '”? Whatever runs in it stops too. Its files stay as they are.');
+      $('cs-end').disabled = confirming;
+      // the first message
+      const fm = s.first_message;
+      const first = $('cs-first');
+      if (fm && fm.state !== 'sent') {
+        setHidden(first, false);
+        setTone(first, fm.state === 'waiting' ? 'running' : 'amber');
+        const sig = fm.state + '|' + fm.reason;
+        if (first._sig !== sig) {
+          first._sig = sig;
+          const kids = [h('span', { text: fm.state === 'waiting' ? 'Your first message will be typed in once Claude shows its message box.' : 'Your first message was not sent. ' + fm.reason })];
+          if (fm.state === 'not-sent' && fm.text) {
+            kids.push(h('span', { class: 'cpane__alert-actions' }, [h('button', {
+              type: 'button', class: 'btn', text: 'Put it in the message box',
+              on: { click: () => { $('cs-text').value = fm.text; this.drafts.set(s.name, fm.text); this.setTab('screen'); $('cs-text').focus(); } },
+            })]));
+          }
+          first.replaceChildren(...kids);
+        }
+      } else setHidden(first, true);
+      // what the last action said
+      const say = this.say && this.say.name === s.name && (!this.say.until || this.say.until > nowMs()) ? this.say : null;
+      const alert = $('cs-alert');
+      setHidden(alert, !say);
+      if (say) {
+        setTone(alert, say.tone === 'ok' ? 'done' : 'failed');
+        const sig = say.text + '|' + (say.action ? say.action.label : '');
+        if (alert._sig !== sig) {
+          alert._sig = sig;
+          const kids = [h('span', { text: say.text })];
+          if (say.action) kids.push(h('span', { class: 'cpane__alert-actions' }, [h('button', { type: 'button', class: 'btn', text: say.action.label, on: { click: () => { this.say = null; say.action.run(); } } })]));
+          alert.replaceChildren(...kids);
+        }
+      }
+      // tabs
+      for (const b of $('cs-tabs').querySelectorAll('[role=tab]')) {
+        const on = b.dataset.tab === this.tab;
+        setAttr(b, 'aria-selected', on ? 'true' : 'false');
+        setAttr(b, 'tabindex', on ? null : '-1');
+      }
+      setHidden($('cs-screen-panel'), this.tab !== 'screen');
+      setHidden($('cs-changes-panel'), this.tab !== 'changes');
+      const c = Changes.get(s.folder);
+      const nfiles = c.data && c.data.repo ? (c.data.files || []).length : null;
+      setText($('cs-tab-changes-n'), nfiles ? String(nfiles) : '');
+      if (this.tab === 'screen') this.renderScreen(s);
+      else {
+        Changes.render($('cs-changes-panel'), s.folder);
+        if (!c.busy && (!c.at || nowMs() - c.at > 15000)) Changes.load(s.folder);
+      }
+    },
+
+    renderScreen(s) {
+      const box = $('cs-screen');
+      const sc = this.screen && this.screen.name === s.name ? this.screen : null;
+      const text = sc ? sc.text : null;
+      if (box._text === text && box._for === s.name) return;
+      const fresh = box._for !== s.name;
+      const atBottom = fresh || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box._text = text; box._for = s.name;
+      if (text == null) { box.replaceChildren(h('div', { class: 'screen__wait', text: 'Reading the screen…' })); return; }
+      const frag = document.createDocumentFragment();
+      const lines = text.split('\n');
+      for (const line of lines) {
+        if (RULE_LINE.test(line)) frag.append(h('div', { class: 'screen__rule', 'aria-hidden': 'true' }));
+        else frag.append(h('div', { class: 'screen__line', text: line || ' ' }));
+      }
+      if (!text.trim()) frag.append(h('div', { class: 'screen__wait', text: 'The screen is empty.' }));
+      box.replaceChildren(frag);
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    },
+
+    renderFolder(path) {
+      const x = ((this.folders && this.folders.folders) || []).find((f) => f.path === path);
+      setText($('cf-title'), x ? x.name : path.split('/').pop() || path);
+      const n = ((this.data && this.data.sessions) || []).filter((s) => s.folder === path).length;
+      const bits = [tildePath(path)];
+      if (x && x.sources.includes('project')) bits.push('pushed by agentbox');
+      if (n) bits.push(Fmt.plural(n, 'session') + ' running here');
+      setText($('cf-sub'), bits.join(' · '));
+      setAttr($('cf-sub'), 'title', path);
+      $('cf-start').disabled = $('ctl-new').disabled;
+      const here = ((this.data && this.data.sessions) || []).filter((s) => s.folder === path);
+      reconcile($('cf-sessions'), here, (s) => s.name, (s) => {
+        const b = h('button', { type: 'button', class: 'pill', 'data-session': s.name });
+        b._name = h('span', { class: 'pill__name' });
+        b._chip = h('span');
+        b.append(b._name, b._chip);
+        b.addEventListener('click', () => this.select({ kind: 'session', id: b.dataset.session }, true));
+        return b;
+      }, (b, s) => {
+        const st = statusOf(s);
+        setText(b._name, s.name);
+        setChip(b._chip, st.state, st.word);
+        setAttr(b, 'title', 'Open session ' + s.name);
+      });
+      setHidden($('cf-sessions'), !here.length);
+      Changes.render($('cf-changes'), path);
+      const c = Changes.get(path);
+      if (!c.busy && (!c.at || nowMs() - c.at > 15000)) Changes.load(path);
+    },
+
+    renderNew(fill) {
+      const f = this.folders;
+      const sel = $('cn-folder');
+      const folders = (f && f.folders) || [];
+      const sig = JSON.stringify(folders.map((x) => x.path));
+      if (sel._sig !== sig || fill) {
+        const keep = fill && this.newFolder ? this.newFolder : sel.value || this.newFolder;
+        sel._sig = sig;
+        sel.replaceChildren(...folders.map((x) => h('option', { value: x.path, text: x.name + ' — ' + tildePath(x.path) })));
+        if (!folders.length) sel.append(h('option', { value: '', text: 'No folders to choose from yet' }));
+        if (keep && folders.some((x) => x.path === keep)) sel.value = keep;
+      }
+      setText($('cn-name-default'), (f && f.next_name) || 'agent-1');
+      if (f && f.ready_timeout) setText($('cn-wait'), f.ready_timeout >= 120 && f.ready_timeout % 60 === 0 ? (f.ready_timeout / 60) + ' minutes' : Fmt.plural(Math.round(f.ready_timeout), 'second'));
+      setAttr($('cn-name'), 'placeholder', (f && f.next_name) || 'agent-1');
+      const off = $('ctl-new').disabled;
+      $('cn-start').disabled = off || !folders.length;
+      if (off && !$('cn-err').textContent) setText($('cn-err'), $('ctl-note').textContent);
+    },
+  };
+
+  // ════════════════════════════════════════════════════════════════════════
   // Keys
   // ════════════════════════════════════════════════════════════════════════
   function onKey(e) {
@@ -2118,6 +2852,10 @@
       return;
     }
     if (!$('help').hidden && (e.key === 'Escape' || e.key === '?')) { Help.toggle(false); e.preventDefault(); return; }
+    if (Ctl.on) {        // the workflow shortcuts act on the Workflows view only
+      if (e.key === '?') { Help.toggle(); e.preventDefault(); }
+      return;
+    }
     const inDrawer = $('drawer').contains(t);
     const inPanel = inDrawer && t.closest && t.closest('.panel');       // it scrolls natively
     const onControl = t && (t.tagName === 'BUTTON' || t.tagName === 'A');
@@ -2292,6 +3030,7 @@
 
   /** Once a second: clocks, elapsed times and the timeline's "now". */
   function tick() {
+    Ctl.tick();
     TopBar.renderLive();
     if (!S.data || document.hidden) return;
     for (const el of document.querySelectorAll('[data-tick-agent]')) {
@@ -2320,6 +3059,7 @@
   function boot() {
     TopBar.init();
     Drawer.init();
+    Ctl.init();
     document.addEventListener('keydown', onKey);
     $('filter').addEventListener('input', onFilter);
     $('filter-clear').addEventListener('click', () => { clearFilter(); $('filter').focus(); });
@@ -2341,8 +3081,8 @@
     });
     document.addEventListener('visibilitychange', () => {
       TopBar.renderLive();
-      if (!document.hidden) poll(true);
-      else { clearTimeout(timer); timer = null; }
+      if (!document.hidden) { poll(true); Ctl.poll(true); }
+      else { clearTimeout(timer); timer = null; clearTimeout(Ctl.timer); Ctl.timer = null; }
     });
     // the overlay drawer starts under the top bar, whatever its height
     const topbar = $('topbar');
