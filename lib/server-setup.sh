@@ -22,7 +22,10 @@ apt() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 echo "== packages"
 apt update -q >/dev/null
 apt install -y -q git rsync tmux jq curl ca-certificates gnupg build-essential sqlite3 \
-  python3 python3-venv python3-dev python3-pip unzip >/dev/null
+  python3 python3-venv python3-dev python3-pip unzip cron >/dev/null
+
+echo "== cron: it starts your services (agentbox services) again after the server restarts"
+$SUDO systemctl enable --now cron >/dev/null 2>&1 || echo "   (couldn't turn cron on with systemctl; services won't come back by themselves after a restart)"
 
 if [ "$NODE_MAJOR" != none ]; then
   echo "== Node.js $NODE_MAJOR"

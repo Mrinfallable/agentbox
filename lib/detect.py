@@ -126,6 +126,15 @@ CLAUDE_EXTRA=()           # more of ~/.claude to copy at setup, e.g. ("skills" "
 COPY_CLAUDE_HOOKS=no      # copy the hooks from your ~/.claude/settings.json (their paths must exist there)
 SERVER_NOTES=""           # extra instructions for Claude on the server, about this project
 
+# Dev servers kept running on the server (agentbox services): "name|folder|command", with the
+# folder relative to this one. Bind them to 127.0.0.1; open them with VS Code's Ports panel or
+# `agentbox tunnel PORT`. For example, a Django back end and a Vite front end:
+SERVICES=()
+# SERVICES=(
+#   "django|backend|.venv/bin/python manage.py runserver 127.0.0.1:8000"
+#   "vite|frontend|npm run dev -- --host 127.0.0.1 --port 5173"
+# )
+
 SESSION_NAME=""           # the tmux session name (default: this folder's name)
 BACKUP_DIR=""             # where pulls keep old versions (default: ~/.local/state/agentbox/…)""")
 
