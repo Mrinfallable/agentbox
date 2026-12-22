@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""
+workflows: a live dashboard for Claude Code's workflows and subagents.
+
+  workflows              full-screen dashboard for the most recent session
+  workflows -s 3981      a different session (id prefix)
+  workflows --list       sessions that have agents, newest first
+  workflows --once       print a plain snapshot and exit (no full screen)
+  workflows --all        include older, finished workflows and agents
+
+Only what is current is shown by default: workflows still running or active in the last
+20 minutes, and agents that are running or recently ended. Press h to show the rest.
+
+Keys
+  up/down  j/k   select an agent          Enter/Tab   zoom the activity pane
+  PgUp/PgDn      scroll the activity      End/Home    follow the tail / go to top
+  p              the agent's prompt       r           its result (once finished)
+  w              wrap long lines          h           show / hide older runs
+  Esc            back out                 q  quit     ?  help
+
+Read-only: it parses the transcripts Claude Code writes under ~/.claude/projects.
+"""
+import argparse
+import curses
+import glob
+import json
+import locale
+import os
+import re
+import sys
+import textwrap
+import time
+from datetime import datetime
+
+PROJECTS = os.path.expanduser('~/.claude/projects')
+DONE_WORDS = {'completed', 'complete', 'done', 'finished', 'result', 'succeeded',
+              'success', 'cached', 'returned'}
+FAIL_WORDS = {'failed', 'error', 'errored', 'crashed'}
+STOP_WORDS = {'skipped', 'killed', 'cancelled', 'canceled', 'aborted', 'stopped'}
+SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+STALE_SECS = 15 * 60       # no transcript writes for this long: the agent has ended
+RECENT_SECS = 20 * 60      # what still counts as current when older runs are hidden
+BETWEEN_PHASES = 90        # a run with nothing running but this fresh is between phases
+ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
+
+
+def clean(s):
+    """Text safe to hand to curses: no escape codes, tabs or control characters."""
+    s = ANSI.sub('', str(s)).replace('\t', '    ')
+    return ''.join(ch if ch == '\n' or ch >= ' ' else ' ' for ch in s)
+
+
+def one_line(s, n=None):
+    s = ' '.join(clean(s).split())
+    if n is not None and len(s) > n:
+        return s[: max(0, n - 1)] + '…'
+    return s
+
+
+def epoch(ts):
+    try:
+        return datetime.fromisoformat(str(ts).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def dur(secs):
+    secs = int(max(0, secs))
+    if secs < 60:
+        return f'{secs}s'
+    if secs < 3600:
+        return f'{secs // 60}m{secs % 60:02d}s'
+    return f'{secs // 3600}h{(secs % 3600) // 60:02d}m'
+
+
+def kfmt(n):
+    return f'{n / 1000:.0f}k' if n >= 10000 else (f'{n / 1000:.1f}k' if n >= 1000 else str(n))
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# ── Sessions ────────────────────────────────────────────────────────────────
+
+def sessions():
+    """(newest activity, session dir) for every session that spawned agents."""
+    out = []
+    for sub in glob.glob(os.path.join(PROJECTS, '*', '*', 'subagents')):
+        files = glob.glob(os.path.join(sub, '**', '*.jsonl'), recursive=True)
+        if files:
+            out.append((max(os.path.getmtime(f) for f in files), os.path.dirname(sub)))
+    return sorted(out, reverse=True)
+
+
+def pick_session(prefix):
+    found = sessions()
+    if not found:
+        sys.exit('No agent transcripts under ~/.claude/projects yet.')
+    if prefix:
+        hits = [d for _, d in found if os.path.basename(d).startswith(prefix)]
+        if not hits:
+            sys.exit(f'No session id starts with {prefix!r}. Try: workflows --list')
+        return hits[0]
+    return found[0][1]
+
+
+# ── One agent's transcript, read incrementally ──────────────────────────────
+
+class Transcript:
+    def __init__(self, path):
+        self.path, self.offset, self.partial = path, 0, b''
+        self.first = self.last = None
+        self.tools = 0
+        self.out_by_msg = {}
+        self.ctx = 0
+        self.stop = None
+        self.prompt = ''
+        self.events = []        # (epoch, kind, text)
+        self.structured = None  # the StructuredOutput payload, once called
+        self.last_text = ''
+        self.last_tool = ''
+        self.api_error = None   # the text of an API error the agent stopped on
+
+    @property
+    def out_tokens(self):
+        return sum(self.out_by_msg.values())
+
+    def poll(self):
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(self.offset)
+                chunk = f.read()
+        except OSError:
+            return
+        if not chunk:
+            return
+        self.offset += len(chunk)
+        lines = (self.partial + chunk).split(b'\n')
+        self.partial = lines.pop()
+        for raw in lines:
+            if raw.strip():
+                try:
+                    self._ingest(json.loads(raw))
+                except ValueError:
+                    pass
+
+    def _ingest(self, e):
+        kind = e.get('type')
+        if kind not in ('assistant', 'user'):
+            return
+        ts = epoch(e.get('timestamp', '')) or time.time()
+        self.first = self.first or ts
+        self.last = ts
+        msg = e.get('message') or {}
+        content = msg.get('content')
+        if isinstance(content, str):
+            content = [{'type': 'text', 'text': content}]
+        if kind == 'assistant':
+            self.stop = msg.get('stop_reason')
+            # An API error (a usage limit, an overload) is written as a synthetic
+            # assistant message, and the agent stops there unless a retry follows,
+            # which clears it. The journal records no failure, so this is the signal.
+            if e.get('isApiErrorMessage'):
+                said = next((i.get('text') for i in content or []
+                             if isinstance(i, dict) and i.get('type') == 'text'), None)
+                self.api_error = said or e.get('apiError') or 'API error'
+            else:
+                self.api_error = None
+            u = msg.get('usage') or {}
+            # One response can be written as several entries (one per block), each
+            # carrying the same usage, so count it once per message id.
+            mid = msg.get('id') or id(e)
+            self.out_by_msg[mid] = max(self.out_by_msg.get(mid, 0), u.get('output_tokens') or 0)
+            self.ctx = max(self.ctx, (u.get('input_tokens') or 0)
+                           + (u.get('cache_read_input_tokens') or 0)
+                           + (u.get('cache_creation_input_tokens') or 0))
+        else:
+            self.stop = None          # a tool result means another turn is coming
+        for item in content or []:
+            t = item.get('type')
+            if t == 'text':
+                text = item.get('text', '')
+                if kind == 'user':
+                    if not self.prompt:
+                        self.prompt = text
+                elif text.strip():
+                    self.last_text = text
+                    self.events.append((ts, 'text', text))
+            elif t == 'tool_use':
+                self.tools += 1
+                name, inp = item.get('name', '?'), item.get('input') or {}
+                if name == 'StructuredOutput':
+                    self.structured = inp
+                self.last_tool = describe(name, inp)
+                self.events.append((ts, 'tool', self.last_tool))
+            elif t == 'tool_result':
+                body = item.get('content')
+                if isinstance(body, list):
+                    body = '\n'.join(x.get('text', '') for x in body if isinstance(x, dict))
+                self.events.append((ts, 'error' if item.get('is_error') else 'result',
+                                    str(body or '')))
+
+
+def describe(name, inp):
+    if name == 'Bash':
+        d, cmd = inp.get('description', ''), inp.get('command', '')
+        return f'Bash  {d}  $ {cmd}' if d else f'Bash  $ {cmd}'
+    if name == 'StructuredOutput':
+        return 'StructuredOutput  (returning its result)'
+    for key in ('file_path', 'path', 'pattern', 'url', 'description', 'query', 'prompt',
+                'skill'):
+        if inp.get(key):
+            return f'{name}  {inp[key]}'
+    return name
+
+
+# ── Workflow runs and agents ────────────────────────────────────────────────
+
+class Run:
+    def __init__(self, path, session):
+        self.id = os.path.basename(path)
+        self.dir = path
+        self.name, self.desc, self.phases = self.id, '', []
+        script = glob.glob(os.path.join(session, 'workflows', 'scripts', f'*-{self.id}.js'))
+        if script:
+            self._read_meta(script[0])
+        self.state = {}       # agentId -> last journal event type
+        self.result = {}      # agentId -> journal-recorded return value, if any
+        self.phase_of = {}
+        self.end = None       # workflow-level terminal event type
+        self.launched = os.path.getctime(path)
+        self.jpos = 0
+
+    def _read_meta(self, path):
+        try:
+            src = open(path).read()
+        except OSError:
+            return
+        m = re.search(r'export\s+const\s+meta\s*=\s*\{(.*?)\n\}', src, re.S)
+        block = m.group(1) if m else src[:4000]
+        q = r'([\'"`])(.*?)(?<!\\)\1'
+        if (n := re.search(r'\bname\s*:\s*' + q, block)):
+            self.name = n.group(2)
+        if (d := re.search(r'\bdescription\s*:\s*' + q, block, re.S)):
+            self.desc = d.group(2)
+        if (p := re.search(r'\bphases\s*:\s*\[(.*?)\]', block, re.S)):
+            self.phases = [t[1] for t in re.findall(r'\btitle\s*:\s*' + q, p.group(1))]
+
+    def poll(self):
+        try:
+            with open(os.path.join(self.dir, 'journal.jsonl')) as f:
+                f.seek(self.jpos)
+                data = f.read()
+        except OSError:
+            return
+        if not data or not data.endswith('\n'):
+            data = data[: data.rfind('\n') + 1]
+        self.jpos += len(data.encode())
+        keys = getattr(self, '_keys', {})
+        for line in data.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            t = str(ev.get('type', '?'))
+            if ev.get('key') and ev.get('agentId'):
+                keys[ev['key']] = ev['agentId']
+            aid = ev.get('agentId') or keys.get(ev.get('key'))
+            if aid:
+                self.state[aid] = t
+                if ev.get('phase'):
+                    self.phase_of[aid] = ev['phase']
+                for k in ('result', 'value', 'output', 'returnValue'):
+                    if k in ev:
+                        self.result[aid] = ev[k]
+            elif t not in ('launched', 'started'):
+                self.end = t
+        self._keys = keys
+
+
+class Agent:
+    def __init__(self, path, run=None):
+        self.path = path
+        self.id = os.path.basename(path)[len('agent-'):-len('.jsonl')]
+        meta = read_json(path[: -len('.jsonl')] + '.meta.json')
+        self.label = meta.get('description') or meta.get('agentType') or self.id[:8]
+        self.run = run
+        self.phase = meta.get('workflowPhase') or ''
+        self.kind = 'workflow' if run else (
+            'background' if meta.get('requestShape') == 'background' else 'subagent')
+        self.tr = Transcript(path)
+        self.born = os.path.getctime(path)
+
+    @property
+    def quiet(self):
+        try:
+            return time.time() - os.path.getmtime(self.path)
+        except OSError:
+            return 0
+
+    @property
+    def state(self):
+        j = self.run.state.get(self.id) if self.run else None
+        if j:
+            jl = j.lower()
+            if jl in DONE_WORDS:
+                return 'done'
+            if jl in FAIL_WORDS:
+                return 'failed'
+            if jl in STOP_WORDS:
+                return jl
+        if self.tr.api_error and self.quiet > 30:
+            return 'failed'
+        if self.tr.stop == 'end_turn' and self.quiet > 5:
+            return 'done'
+        if self.tr.structured is not None and self.tr.stop is None and self.quiet > 15:
+            return 'done'
+        # A working agent writes on every tool call; the longest single command it can
+        # run is ten minutes. Silent for longer than that, it has ended without a final
+        # message this script can see (a background agent's hand-back, a killed session).
+        if self.quiet > STALE_SECS:
+            return 'ended'
+        return 'running'
+
+    @property
+    def elapsed(self):
+        start = self.tr.first or self.born
+        end = self.tr.last if self.state != 'running' and self.tr.last else time.time()
+        return end - start
+
+    @property
+    def result(self):
+        if self.run and self.id in self.run.result:
+            return self.run.result[self.id]
+        if self.tr.structured is not None:
+            return self.tr.structured
+        return self.tr.last_text if self.state == 'done' else None
+
+
+class Model:
+    def __init__(self, session):
+        self.session = session
+        self.runs, self.agents = {}, {}
+        self.show_all = False
+
+    def refresh(self):
+        sub = os.path.join(self.session, 'subagents')
+        for p in glob.glob(os.path.join(sub, 'agent-*.jsonl')):
+            if p not in self.agents:
+                self.agents[p] = Agent(p)
+        for rd in glob.glob(os.path.join(sub, 'workflows', 'wf_*')):
+            if rd not in self.runs:
+                self.runs[rd] = Run(rd, self.session)
+            run = self.runs[rd]
+            run.poll()
+            for p in glob.glob(os.path.join(rd, 'agent-*.jsonl')):
+                if p not in self.agents:
+                    self.agents[p] = Agent(p, run)
+        for a in self.agents.values():
+            a.tr.poll()
+            if a.run and not a.phase:
+                a.phase = a.run.phase_of.get(a.id, '')
+
+    def last_activity(self, run):
+        """When anything in the run last wrote: its journal or any agent's transcript."""
+        try:
+            return max(os.path.getmtime(p) for p in glob.glob(os.path.join(run.dir, '*')))
+        except ValueError:
+            return run.launched
+
+    def visible_runs(self):
+        """Every run with --all or h; otherwise the current ones, or at least the newest."""
+        runs = sorted(self.runs.values(), key=lambda r: r.launched)
+        if self.show_all:
+            return runs
+        now = time.time()
+        keep = [r for r in runs if self.run_state(r) == 'running'
+                or now - self.last_activity(r) < RECENT_SECS]
+        return keep or runs[-1:]
+
+    def ordered(self):
+        """Workflow agents run by run in phase order, then everything else."""
+        out = []
+        for run in self.visible_runs():
+            mine = [a for a in self.agents.values() if a.run is run]
+            order = {p: i for i, p in enumerate(run.phases)}
+            mine.sort(key=lambda a: (order.get(a.phase, 99), a.born))
+            out.extend(mine)
+        rest = [a for a in self.agents.values() if not a.run and (
+            self.show_all or a.state == 'running' or a.quiet < RECENT_SECS)]
+        out.extend(sorted(rest, key=lambda a: a.born))
+        return out
+
+    def run_state(self, run):
+        mine = [a for a in self.agents.values() if a.run is run]
+        if run.end:
+            return run.end
+        if any(a.state == 'running' for a in mine):
+            return 'running'
+        # Nothing running yet something wrote moments ago: one phase has ended and the
+        # script is about to start the next, so the run is not over.
+        if time.time() - self.last_activity(run) < BETWEEN_PHASES:
+            return 'running' if mine else 'starting'
+        if any(a.state == 'failed' for a in mine):
+            return 'failed'
+        return 'finished' if mine else 'ended'
+
+
+# ── Plain snapshot (--once) ─────────────────────────────────────────────────
+
+def snapshot(model):
+    model.refresh()
+    print(f'session {os.path.basename(model.session)[:8]}  {datetime.now():%H:%M:%S}')
+    for run in model.visible_runs():
+        print(f'\n{run.name}  [{model.run_state(run)}]  {one_line(run.desc, 80)}')
+        for ph in run.phases or sorted({a.phase for a in model.agents.values() if a.run is run}):
+            mine = [a for a in model.agents.values() if a.run is run and a.phase == ph]
+            done = sum(a.state != 'running' for a in mine)
+            print(f'  {ph:<14} {done}/{len(mine)} finished')
+    print()
+    shown = model.ordered()
+    for a in shown:
+        said = (a.tr.last_tool if a.state == 'running' else
+                f'failed: {a.tr.api_error}' if a.state == 'failed' and a.tr.api_error else
+                a.tr.last_text)
+        print(f'{a.state:<8} {one_line(a.label, 28):<28} {a.phase or a.kind:<12} '
+              f'{dur(a.elapsed):>7} {a.tr.tools:>4} tools {kfmt(a.tr.out_tokens):>6} out  '
+              f'{one_line(said, 70)}')
+    hidden = len(model.agents) - len(shown)
+    if hidden:
+        print(f'\n({hidden} older agents hidden; workflows --all shows them)')
+
+
+# ── Full-screen dashboard ───────────────────────────────────────────────────
+
+class UI:
+    HELP = [
+        'up/down  j/k    select an agent',
+        'Enter / Tab     zoom the activity pane (again to unzoom)',
+        'PgUp / PgDn     scroll the activity',
+        'End  /  Home    follow the newest / jump to the oldest',
+        'p               show the agent\'s prompt',
+        'r               show its result (structured output or final message)',
+        'a               back to the activity stream',
+        'w               wrap long lines on/off',
+        'h               show / hide older workflows and agents',
+        'Esc             back out of zoom / prompt / result',
+        'q               quit',
+    ]
+
+    def __init__(self, scr, model):
+        self.scr, self.m = scr, model
+        self.sel_id = None
+        self.zoom = False
+        self.view = 'activity'      # activity | prompt | result
+        self.wrap = False
+        self.scroll = 0             # lines up from the bottom (0 = follow)
+        self.help = False
+        self.list_top = 0
+        self.tick = 0
+        curses.curs_set(0)
+        scr.keypad(True)
+        scr.timeout(250)
+        self.c = {}
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            for i, (name, fg) in enumerate([('green', curses.COLOR_GREEN),
+                                            ('yellow', curses.COLOR_YELLOW),
+                                            ('red', curses.COLOR_RED),
+                                            ('cyan', curses.COLOR_CYAN),
+                                            ('magenta', curses.COLOR_MAGENTA),
+                                            ('blue', curses.COLOR_BLUE)], start=1):
+                curses.init_pair(i, fg, bg)
+                self.c[name] = curses.color_pair(i)
+
+    def col(self, name):
+        return self.c.get(name, 0)
+
+    def put(self, y, x, text, attr=0, width=None):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        width = w - x if width is None else min(width, w - x)
+        if width <= 0:
+            return
+        try:
+            self.scr.addnstr(y, x, text, width, attr)
+        except curses.error:
+            pass  # writing the bottom-right cell raises; the text is there anyway
+
+    # ── main loop ──
+    def run(self):
+        last_poll = 0
+        while True:
+            if time.time() - last_poll > 1:
+                self.m.refresh()
+                last_poll = time.time()
+            self.tick += 1
+            self.draw()
+            k = self.scr.getch()
+            if k == -1:
+                continue
+            if not self.key(k):
+                return
+
+    def agents(self):
+        return self.m.ordered()
+
+    def selected(self, agents):
+        if not agents:
+            return None
+        ids = [a.id for a in agents]
+        if self.sel_id not in ids:
+            running = [a for a in agents if a.state == 'running']
+            self.sel_id = (running[0] if running else agents[-1]).id
+        return agents[ids.index(self.sel_id)]
+
+    def key(self, k):
+        agents = self.agents()
+        cur = self.selected(agents)
+        h, _ = self.scr.getmaxyx()
+        page = max(1, h // 2)
+        if self.help:
+            self.help = False
+            return True
+        if k == ord('q'):
+            return False
+        if k == 27:
+            # Back out rather than quit: an arrow key whose bytes arrive split (slow
+            # SSH, an unknown terminal) reads as a bare Esc, and quitting on that
+            # would throw you out of the dashboard for pressing an arrow.
+            if self.view != 'activity':
+                self.view, self.scroll = 'activity', 0
+            elif self.zoom:
+                self.zoom = False
+            return True
+        if k == ord('?'):
+            self.help = True
+        elif k in (curses.KEY_DOWN, ord('j')) and agents:
+            i = [a.id for a in agents].index(cur.id)
+            self.sel_id = agents[min(len(agents) - 1, i + 1)].id
+            self.scroll, self.view = 0, 'activity'
+        elif k in (curses.KEY_UP, ord('k')) and agents:
+            i = [a.id for a in agents].index(cur.id)
+            self.sel_id = agents[max(0, i - 1)].id
+            self.scroll, self.view = 0, 'activity'
+        elif k in (10, 13, curses.KEY_ENTER, 9):
+            self.zoom = not self.zoom
+        elif k == curses.KEY_PPAGE:
+            self.scroll += page
+        elif k == curses.KEY_NPAGE:
+            self.scroll = max(0, self.scroll - page)
+        elif k == curses.KEY_END:
+            self.scroll = 0
+        elif k == curses.KEY_HOME:
+            self.scroll = 10 ** 9
+        elif k == ord('p'):
+            self.view, self.scroll = ('activity' if self.view == 'prompt' else 'prompt'), 10 ** 9
+        elif k == ord('r'):
+            self.view, self.scroll = ('activity' if self.view == 'result' else 'result'), 10 ** 9
+        elif k == ord('a'):
+            self.view, self.scroll = 'activity', 0
+        elif k == ord('w'):
+            self.wrap = not self.wrap
+        elif k == ord('h'):
+            self.m.show_all = not self.m.show_all
+            self.list_top = 0
+        return True
+
+    # ── drawing ──
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 8 or w < 40:
+            self.put(0, 0, 'Terminal too small for the dashboard.')
+            scr.refresh()
+            return
+        agents = self.agents()
+        cur = self.selected(agents)
+        running = sum(a.state == 'running' for a in agents)
+        tools = sum(a.tr.tools for a in agents)
+        toks = sum(a.tr.out_tokens for a in agents)
+
+        # header
+        hidden = len(self.m.agents) - len(agents)
+        scope = (f'   {hidden} older hidden (h)' if hidden else
+                 '   showing all (h hides older)' if self.m.show_all else '')
+        left = (f' Claude agents  session {os.path.basename(self.m.session)[:8]}   '
+                f'{running} running  {len(agents) - running} finished   '
+                f'{tools} tool calls   {kfmt(toks)} output tokens{scope}')
+        right = f'{datetime.now():%H:%M:%S}   ? help  q quit '
+        self.put(0, 0, ' ' * w, curses.A_REVERSE)
+        self.put(0, 0, left, curses.A_REVERSE | curses.A_BOLD)
+        self.put(0, max(len(left) + 2, w - len(right)), right, curses.A_REVERSE)
+        y = 1
+
+        if not agents:
+            self.put(2, 2, 'No agents in this session yet.', curses.A_DIM)
+            scr.refresh()
+            return
+
+        if not self.zoom:
+            y = self.draw_runs(y + 1, w)
+            list_h = max(3, min(len(agents) + 2, (h - y) // 2))
+            self.draw_list(y, list_h, w, agents, cur)
+            y += list_h
+        self.draw_detail(y, h - y, w, cur)
+        if self.help:
+            self.draw_help(h, w)
+        scr.refresh()
+
+    def glyph(self, state):
+        if state == 'running':
+            return SPIN[self.tick % len(SPIN)], self.col('green') | curses.A_BOLD
+        if state == 'done':
+            return '✓', self.col('green')
+        if state == 'failed':
+            return '✗', self.col('red') | curses.A_BOLD
+        if state == 'ended':
+            return '·', curses.A_DIM
+        return '•', self.col('yellow')
+
+    def draw_runs(self, y, w):
+        for run in self.m.visible_runs():
+            st = self.m.run_state(run)
+            mine = [a for a in self.m.agents.values() if a.run is run]
+            started = min([a.tr.first or a.born for a in mine] or [run.launched])
+            ended = max([a.tr.last or 0 for a in mine] or [0])
+            took = (time.time() if st == 'running' else ended or time.time()) - started
+            colr = self.col('green') if st == 'running' else (
+                self.col('red') if st in FAIL_WORDS else curses.A_DIM)
+            self.put(y, 1, '◆ ', self.col('cyan'))
+            self.put(y, 3, run.name, curses.A_BOLD)
+            x = 4 + len(run.name)
+            self.put(y, x, f' {st} ', colr | curses.A_BOLD)
+            x += len(st) + 2
+            self.put(y, x, f' {dur(took)}  ', curses.A_DIM)
+            x += len(dur(took)) + 3
+            self.put(y, x, one_line(run.desc), curses.A_DIM, w - x - 1)
+            y += 1
+            # phase strip: Propose ✓ 3/3 › Judge ⠋ 1/3 › Synthesize ○
+            x = 3
+            phases = run.phases or sorted({a.phase for a in mine})
+            for i, ph in enumerate(phases):
+                ag = [a for a in mine if a.phase == ph]
+                fin = sum(a.state != 'running' for a in ag)
+                if not ag:
+                    mark, attr, count = '○', curses.A_DIM, ''
+                elif fin < len(ag):
+                    mark, attr = SPIN[self.tick % len(SPIN)], self.col('green') | curses.A_BOLD
+                    count = f' {fin}/{len(ag)}'
+                else:
+                    mark, attr, count = '✓', self.col('green'), f' {fin}/{len(ag)}'
+                if i:
+                    self.put(y, x, ' › ', curses.A_DIM)
+                    x += 3
+                self.put(y, x, mark + ' ', attr)
+                self.put(y, x + 2, ph, curses.A_BOLD if ag and fin < len(ag) else
+                         (0 if ag else curses.A_DIM))
+                self.put(y, x + 2 + len(ph), count, curses.A_DIM)
+                x += 2 + len(ph) + len(count)
+            y += 2
+        return y
+
+    def draw_list(self, y, height, w, agents, cur):
+        self.put(y, 0, '─' * w, curses.A_DIM)
+        self.put(y, 2, ' Agents ', self.col('cyan') | curses.A_BOLD)
+        rows = height - 2
+        idx = [a.id for a in agents].index(cur.id)
+        if idx < self.list_top:
+            self.list_top = idx
+        elif idx >= self.list_top + rows:
+            self.list_top = idx - rows + 1
+        self.list_top = max(0, min(self.list_top, max(0, len(agents) - rows)))
+        for r, a in enumerate(agents[self.list_top:self.list_top + rows]):
+            yy = y + 1 + r
+            sel = a.id == cur.id
+            base = curses.A_REVERSE if sel else 0
+            if sel:
+                self.put(yy, 0, ' ' * w, base)
+            g, gattr = self.glyph(a.state)
+            self.put(yy, 1, g, (gattr | base) if not sel else base | curses.A_BOLD)
+            where = a.phase if a.run else a.kind
+            cols = (f' {one_line(a.label, 24):<24} {one_line(where, 11):<11} '
+                    f'{dur(a.elapsed):>7} {a.tr.tools:>4}t {kfmt(a.tr.out_tokens):>6} ')
+            self.put(yy, 2, cols, base | (curses.A_BOLD if sel else 0))
+            x = 2 + len(cols)
+            if a.state == 'running':
+                doing = a.tr.last_tool
+            elif a.state == 'failed' and a.tr.api_error:
+                doing = f'failed: {a.tr.api_error}'
+            elif a.result is not None:
+                doing = 'finished — r for result'
+            else:
+                doing = 'ended (no activity for 15 min)' if a.state == 'ended' else a.state
+            tone = (self.col('yellow') if a.state == 'running' else
+                    self.col('red') if a.state == 'failed' else curses.A_DIM)
+            self.put(yy, x, one_line(doing, w - x - 1), base | (0 if sel else tone))
+        if len(agents) > rows:
+            self.put(y + height - 1, w - 22,
+                     f' {self.list_top + 1}-{min(len(agents), self.list_top + rows)}'
+                     f' of {len(agents)} ', curses.A_DIM)
+
+    def lines_for(self, a, w):
+        """The selected view as (text, attr) lines, already fitted to width."""
+        out = []
+        width = max(10, w - 2)
+
+        def add(text, attr=0, indent=''):
+            text = clean(text)
+            if self.wrap or self.view != 'activity':
+                for para in text.split('\n') or ['']:
+                    wrapped = textwrap.wrap(para, width - len(indent)) or ['']
+                    out.extend((indent + ln, attr) for ln in wrapped)
+            else:
+                out.append((indent + one_line(text, width - len(indent)), attr))
+
+        if self.view == 'prompt':
+            add(a.tr.prompt or '(no prompt recorded)')
+            return out
+        if self.view == 'result':
+            res = a.result
+            if res is None:
+                add('Not finished yet.' if a.state == 'running' else 'No result recorded.',
+                    curses.A_DIM)
+            elif isinstance(res, (dict, list)):
+                add(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                add(str(res))
+            return out
+        for ts, kind, text in a.tr.events:
+            clock = datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+            if kind == 'tool':
+                add(f'{clock} ▶ {text}', self.col('yellow'))
+            elif kind == 'text':
+                add(f'{clock} » {text}', self.col('magenta'))
+            elif kind == 'error':
+                add(f'         ↳ {text}', self.col('red'))
+            else:
+                n = text.count('\n') + 1
+                first = one_line(text.strip().split('\n', 1)[0] if text.strip() else '(empty)')
+                summary = f'{first}' + (f'   (+{n - 1} lines)' if n > 1 and not self.wrap else '')
+                add(f'         ↳ {summary if not self.wrap else text}', curses.A_DIM)
+        if a.state == 'failed' and a.tr.api_error:
+            add(f'— failed: {a.tr.api_error} —', self.col('red'))
+        elif a.state != 'running':
+            add('— finished · r shows the result —' if a.result is not None
+                else f'— {a.state} —', curses.A_DIM)
+        return out
+
+    def draw_detail(self, y, height, w, a):
+        if height < 3:
+            return
+        title = f' {a.label} '
+        info = (f' {a.state} · {dur(a.elapsed)} · {a.tr.tools} tools · '
+                f'{kfmt(a.tr.out_tokens)} out · context {kfmt(a.tr.ctx)} ')
+        tab = {'activity': 'activity', 'prompt': 'prompt (p)', 'result': 'result (r)'}[self.view]
+        self.put(y, 0, '─' * w, curses.A_DIM)
+        self.put(y, 2, title, self.col('cyan') | curses.A_BOLD)
+        self.put(y, 2 + len(title), f'· {tab} ', self.col('cyan'))
+        self.put(y, max(4 + len(title) + len(tab) + 3, w - len(info) - 1), info, curses.A_DIM)
+        lines = self.lines_for(a, w)
+        rows = height - 2
+        max_scroll = max(0, len(lines) - rows)
+        self.scroll = min(self.scroll, max_scroll)
+        end = len(lines) - self.scroll
+        for r, (text, attr) in enumerate(lines[max(0, end - rows):end]):
+            self.put(y + 1 + r, 1, text, attr)
+        hint = ('following' if self.scroll == 0 else f'{self.scroll} lines up · End to follow')
+        flags = f' {hint} · wrap {"on" if self.wrap else "off"} (w) · p prompt · r result '
+        self.put(y + height - 1, 0, '─' * w, curses.A_DIM)
+        self.put(y + height - 1, max(0, w - len(flags) - 1), flags, curses.A_DIM)
+
+    def draw_help(self, h, w):
+        bw = max(len(s) for s in self.HELP) + 6
+        bh = len(self.HELP) + 4
+        y0, x0 = max(0, (h - bh) // 2), max(0, (w - bw) // 2)
+        for r in range(bh):
+            self.put(y0 + r, x0, ' ' * bw, curses.A_REVERSE)
+        self.put(y0 + 1, x0 + 3, 'Keys', curses.A_REVERSE | curses.A_BOLD)
+        for i, s in enumerate(self.HELP):
+            self.put(y0 + 2 + i, x0 + 3, s, curses.A_REVERSE)
+        self.put(y0 + bh - 1, x0 + 3, 'any key to close', curses.A_REVERSE | curses.A_DIM)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-s', '--session', help='session id prefix (default: most recent)')
+    ap.add_argument('--list', action='store_true', help='list sessions that have agents')
+    ap.add_argument('--once', action='store_true', help='print a snapshot instead of the dashboard')
+    ap.add_argument('-a', '--all', action='store_true',
+                    help='include older, finished workflows and agents (h toggles it live)')
+    args = ap.parse_args()
+
+    if args.list:
+        for mtime, d in sessions():
+            n = len(glob.glob(os.path.join(d, 'subagents', '**', 'agent-*.jsonl'), recursive=True))
+            print(f'{os.path.basename(d)}  {datetime.fromtimestamp(mtime):%Y-%m-%d %H:%M}  '
+                  f'{n} agents  {os.path.basename(os.path.dirname(d))}')
+        return
+    model = Model(pick_session(args.session))
+    model.show_all = args.all
+    if args.once or not sys.stdout.isatty():
+        snapshot(model)
+        return
+    locale.setlocale(locale.LC_ALL, '')
+    os.environ.setdefault('ESCDELAY', '25')    # make Esc quit without a second's lag
+    curses.wrapper(lambda scr: UI(scr, model).run())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

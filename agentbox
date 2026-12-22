@@ -55,14 +55,23 @@ EXTRA_DIRS=(); EXCLUDE=(); NO_PULL=(); SQLITE_DBS=(); ENV_FILES=(); ENV_STRIP_KE
 PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUDE_MEMORY=yes
 NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
 SESSION_NAME=""; BACKUP_DIR=""; SERVER_NOTES=""
-INSTALL_AGENTVIZ=yes; AGENTVIZ_SOURCE=""; AGENTVIZ_REPO="https://github.com/Mrinfallable/agentviz.git"
-AGENTVIZ_PORT=7788; AGENTVIZ_LOCAL_PORT=17788
+INSTALL_AGENTVIZ=yes; AGENTVIZ_PORT=7788; AGENTVIZ_LOCAL_PORT=17788
 GLOBAL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox/config"
 PROJECT_CONF="$ROOT/.agentbox.conf"
+# Settings from before the dashboard (agentviz) became part of agentbox: say so, then carry on.
+unset AGENTVIZ_SOURCE AGENTVIZ_REPO
+old_settings() {  # $1: the config file just read (read at the top level, not in here)
+  local v
+  for v in AGENTVIZ_SOURCE AGENTVIZ_REPO; do
+    [ -n "${!v+x}" ] || continue
+    echo "agentbox: note: $v (in $1) is no longer needed: the dashboard is part of agentbox now. You can delete that line." >&2
+    unset "$v"
+  done
+}
 # shellcheck disable=SC1090
-[ -f "$GLOBAL_CONF" ] && . "$GLOBAL_CONF"
+if [ -f "$GLOBAL_CONF" ]; then . "$GLOBAL_CONF"; old_settings "$GLOBAL_CONF"; fi
 # shellcheck disable=SC1090
-[ -f "$PROJECT_CONF" ] && . "$PROJECT_CONF"
+if [ -f "$PROJECT_CONF" ]; then . "$PROJECT_CONF"; old_settings "$PROJECT_CONF"; fi
 for _v in HOST USER PORT KEY; do eval "[ \"\$_env_$_v\" = __unset__ ] || AGENTBOX_$_v=\"\$_env_$_v\""; done
 [ -n "$SESSION_NAME" ] || SESSION_NAME="$(basename "$ROOT" | sed 's/[^A-Za-z0-9_-]/-/g')"
 STATE="${AGENTBOX_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agentbox/$KEY_NAME}"
@@ -155,9 +164,8 @@ AGENTBOX_USER="root"                   # or the sudo user your provider gives yo
 AGENTBOX_PORT=""                       # "" = 22, or what ~/.ssh/config says
 AGENTBOX_KEY="$AGENTBOX_KEY"           # used if the file exists; otherwise ~/.ssh/config's IdentityFile
 
-# agentviz, the browser view of your agents (agentbox viz). Installed on the server by setup.
-INSTALL_AGENTVIZ=yes
-AGENTVIZ_SOURCE=""                     # a local agentviz clone to send, instead of cloning from GitHub
+# The dashboard of your agents (agentbox viz in the browser, agentbox watch in the terminal).
+INSTALL_AGENTVIZ=yes                   # setup installs it on the server
 AGENTVIZ_LOCAL_PORT=17788              # open it here at http://localhost:17788
 EOF
     echo "   wrote $GLOBAL_CONF: put the server's address in it"
@@ -199,7 +207,7 @@ cmd_setup() {
   retry rsync -z -e "$RSH" "$LIB/server-setup.sh" "$(DEST):.agentbox/server-setup.sh"
   r "NODE_MAJOR=$(q "$NODE_MAJOR") INSTALL_CHROME=$(q "$INSTALL_CHROME") INSTALL_DOCKER=$(q "$INSTALL_DOCKER") FIREWALL=$(q "$FIREWALL") SSH_PORT=$(q "${port:-22}") TIMEZONE=$(q "$tz") bash .agentbox/server-setup.sh"
   claude_config
-  [ "$INSTALL_AGENTVIZ" = yes ] && viz_install
+  if [ "$INSTALL_AGENTVIZ" = yes ]; then viz_install; viz_restart; fi
   echo
   echo "Server ready. Next: agentbox push, then agentbox login (once)."
 }
@@ -500,47 +508,63 @@ cmd_tunnel() {
   forward "" "$first_l" "${specs[@]}"
 }
 
-# ---------------------------------------------------------------- agentviz -------------
-viz_install() {
-  note "agentviz on the server (the browser view of your agents)"
-  local d='"$HOME/.local/share/agentviz"' src
-  if [ -n "$AGENTVIZ_SOURCE" ]; then
-    src="$(abspath "${AGENTVIZ_SOURCE%/}")"
-    [ -f "$src/server.py" ] && [ -f "$src/workflows" ] && [ -f "$src/install.sh" ] \
-      || die "AGENTVIZ_SOURCE ($src) isn't an agentviz clone with server.py, workflows and install.sh."
-    echo "   sending $src"
-    r "rm -rf $d/.git; mkdir -p $d"
-    retry rsync "${RS[@]}" -z --delete -e "$RSH" --exclude=.git/ --exclude=__pycache__/ \
-      --exclude=static/fixture/ "$src/" "$(DEST):.local/share/agentviz/"
-  else
-    echo "   from $AGENTVIZ_REPO"
-    r "command -v git >/dev/null || { echo 'git is missing on the server: run agentbox setup' >&2; exit 1; }
-       if [ -d $d/.git ] && git -C $d pull -q --ff-only 2>/dev/null; then :; else
-         rm -rf $d && git clone -q --depth 1 $(q "$AGENTVIZ_REPO") $d; fi"
-  fi
-  r "bash $d/install.sh >/dev/null && echo \"   installed: \$(ls $d/server.py)\""
-}
+# ---------------------------------------------------------------- the dashboard --------
+# agentviz (the browser page) and workflows (the terminal one) are in viz/, beside this
+# script. On the server they run from a copy of this agentbox in ~/.local/share/agentbox,
+# through launchers in ~/.local/bin (lib/launchers.sh), so agentbox itself is there too.
+SELF_FILES=(--exclude=__pycache__/ --exclude='*.pyc' --exclude=/viz/static/fixture/
+  --include=/agentbox --include=/LICENSE --include=/README.md --include='/lib/***' --include='/viz/***'
+  --exclude='*')
 
-# Make sure agentviz answers on the server; start it in a tmux session if not.
+# For remote scripts: viz_cmd LAUNCHER FILE sets CMD to what runs the bundled dashboard: our
+# launcher, or python3 on the file itself when another program has the launcher's name. It
+# fails when the dashboard isn't on the server, or only the old, separate agentviz is.
+VIZ_CMD='viz_cmd() {
+  local l="$HOME/.local/bin/$1" f="$HOME/.local/share/agentbox/viz/$2"
+  [ -f "$f" ] || return 1
+  if grep -qsxF "# Installed by agentbox" "$l"; then CMD=("$l")
+  elif [ -e "$l" ] && ! grep -qsxF "# Installed by agentviz/install.sh" "$l"; then CMD=(python3 -B "$f")
+  else return 1; fi
+}'
+
+viz_install() {
+  note "The dashboard on the server (agentbox viz and agentbox watch), and agentbox itself"
+  check_rsync
+  r 'mkdir -p "$HOME/.local/share/agentbox" "$HOME/.local/bin"'
+  retry rsync "${RS[@]}" -z --delete -e "$RSH" "${SELF_FILES[@]}" "$HERE/" "$(DEST):.local/share/agentbox/"
+  r 'bash "$HOME/.local/share/agentbox/lib/launchers.sh" "$HOME/.local/share/agentbox" "$HOME/.local/bin"
+     if [ -d "$HOME/.local/share/agentviz" ]; then
+       echo "   ~/.local/share/agentviz (the old, separate agentviz) is no longer used: you can delete it."
+     fi'
+  # A dashboard left running would serve the new page from the old server code: stop it,
+  # and the caller starts it again (viz_restart).
+  VIZ_WAS_RUNNING=no
+  if r "tmux kill-session -t agentviz 2>/dev/null"; then VIZ_WAS_RUNNING=yes; fi
+}
+VIZ_WAS_RUNNING=no
+viz_restart() { if [ "$VIZ_WAS_RUNNING" = yes ]; then viz_running; fi; }
+
+# Make sure the dashboard answers on the server; start it in a tmux session if not.
 # Prints one word: running, started, missing, busy or failed (then the log).
 viz_ensure() {
-  r "PORT=$(q "$AGENTVIZ_PORT") bash -s" <<'REMOTE'
-export PATH="$HOME/.local/bin:$PATH"
+  { printf '%s\n' "$VIZ_CMD"; cat <<'REMOTE'; } | r "PORT=$(q "$AGENTVIZ_PORT") bash -s"
 answers() { python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+# First: an old, separate agentviz may be the one answering. Installing replaces and restarts it.
+viz_cmd agentviz server.py || { echo missing; exit 0; }
 if answers; then echo running; exit 0; fi
 if listening; then echo busy; exit 0; fi
-bin="$(command -v agentviz)" || { echo missing; exit 0; }
 mkdir -p "$HOME/.agentbox"
 tmux kill-session -t agentviz 2>/dev/null || true
-# The full path: a tmux server keeps the PATH it started with.
-tmux new-session -d -s agentviz "'$bin' --port $PORT > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
+# Full paths: a tmux server keeps the PATH it started with.
+printf -v line '%q ' "${CMD[@]}"
+tmux new-session -d -s agentviz "$line--port $PORT > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
 for i in $(seq 1 40); do answers && { echo started; exit 0; }; sleep 0.25; done
 echo failed; tail -20 "$HOME/.agentbox/agentviz.log" 2>/dev/null
 REMOTE
 }
 
-viz_running() {  # viz_ensure, installing agentviz first if it's missing
+viz_running() {  # viz_ensure, installing the dashboard first if it's missing
   local out word
   out="$(viz_ensure)"; word="$(printf '%s\n' "$out" | head -1)"
   if [ "$word" = missing ]; then
@@ -549,18 +573,65 @@ viz_running() {  # viz_ensure, installing agentviz first if it's missing
   case "$word" in
     running|started) echo "   agentviz is $word on the server (port $AGENTVIZ_PORT)" ;;
     busy) die "port $AGENTVIZ_PORT on the server is taken by something else; set AGENTVIZ_PORT to another port." ;;
+    missing) die "the dashboard didn't install on the server (the messages above say why)." ;;
     *) printf '%s\n' "$out" | sed '1d' >&2; die "agentviz didn't start on the server (its log is above)." ;;
   esac
 }
 
-cmd_watch() {  # agentviz's terminal dashboard, run on the server, in this terminal
-  need_host
-  local tflag=() rc
+# With no server set, watch and viz show this computer's own agents: that's how they work
+# in a terminal on the server itself.
+no_server_here() {
+  [ -z "$AGENTBOX_HOST" ] || return 1
+  echo "agentbox: no server is set (AGENTBOX_HOST), so this shows the agents on this computer." >&2
+}
+
+here_python() {  # the dashboard runs with this computer's python3
+  command -v python3 >/dev/null || die "the dashboard needs Python 3.12 or later, and python3 isn't installed here."
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
+    || die "the dashboard needs Python 3.12 or later, and python3 here is $(python3 -c 'import platform; print(platform.python_version())') (macOS: brew install python)."
+}
+
+viz_answers() {  # the dashboard answers on this computer's port $1
+  python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$1" 2>/dev/null
+}
+
+viz_here() {  # $1: yes to open a browser. The browser page, from this computer's transcripts.
+  local port="$AGENTVIZ_LOCAL_PORT" url i
+  url="http://localhost:$port/"
+  here_python
+  local_port_open "$port" \
+    && die "localhost:$port is in use here (another 'agentbox viz'?). Close it, or set AGENTVIZ_LOCAL_PORT."
+  # In the background so Ctrl-C reaches this script, whose exit stops the server (cleanup).
+  # Its own banner is left out; its warnings still show.
+  python3 -B "$HERE/viz/server.py" --port "$port" > /dev/null &
+  BG_PID=$!
+  for i in $(seq 1 80); do viz_answers "$port" && break; kill -0 "$BG_PID" 2>/dev/null || break; sleep 0.25; done
+  viz_answers "$port" || die "agentviz didn't start here (its message is above)."
+  echo "agentviz: $url"
+  echo "It reads the agents on this computer. Ctrl-C stops it."
+  if [ "$1" = yes ]; then open_url "$url" || open_elsewhere_hint "$url" "$port"; fi
+  wait "$BG_PID" || true
+  BG_PID=""
+}
+
+cmd_watch() {  # the terminal dashboard: on the server, shown here over ssh; or --here
+  local here=no args=() a tflag=() rc
+  for a in "$@"; do if [ "$a" = --here ]; then here=yes; else args+=("$a"); fi; done
+  if [ "$here" = no ] && no_server_here; then here=yes; fi
+  if [ "$here" = yes ]; then
+    here_python
+    rc=0; python3 -B "$HERE/viz/workflows" "${args[@]}" || rc=$?
+    return "$rc"
+  fi
   [ -t 0 ] && [ -t 1 ] && tflag=(-t)
-  if ! r 'export PATH="$HOME/.local/bin:$PATH"; command -v workflows >/dev/null'; then viz_install; fi
+  if ! r "bash -c $(q "$VIZ_CMD; viz_cmd workflows workflows")"; then viz_install; viz_restart; fi
+  local run="$VIZ_CMD"'
+export PATH="$HOME/.local/bin:$PATH" LANG=C.UTF-8
+viz_cmd workflows workflows || { echo "The dashboard is not installed on the server: run agentbox viz update." >&2; exit 1; }
+exec "${CMD[@]}" "$@"'
   while :; do
     rc=0
-    ssh "${tflag[@]}" "${SSH_OPTS[@]}" "$(DEST)" "export PATH=\"\$HOME/.local/bin:\$PATH\" LANG=C.UTF-8; workflows $(qa "$@")" || rc=$?
+    ssh "${tflag[@]}" "${SSH_OPTS[@]}" "$(DEST)" "bash -c $(q "$run") workflows $(qa "${args[@]}")" || rc=$?
     # 255 is ssh's own failure (a dropped connection); anything else is the dashboard's exit.
     [ "$rc" = 255 ] && [ "${#tflag[@]}" -gt 0 ] || return "$rc"
     echo "   the connection dropped; reconnecting in 5 s (Ctrl-C stops)" >&2
@@ -569,15 +640,24 @@ cmd_watch() {  # agentviz's terminal dashboard, run on the server, in this termi
 }
 
 cmd_viz() {
-  local action=open browser=yes a
+  local action=open browser=yes here=no a
   for a in "$@"; do
     case "$a" in
       stop|update) action="$a" ;;
       --no-browser) browser=no ;;
-      *) die "unknown option $a (agentbox viz [stop|update] [--no-browser])" ;;
+      --here) here=yes ;;
+      *) die "unknown option $a (agentbox viz [stop|update] [--here] [--no-browser])" ;;
     esac
   done
-  need_host
+  if [ "$here" = no ] && no_server_here; then here=yes; fi
+  if [ "$here" = yes ]; then
+    case "$action" in
+      stop) echo "'agentbox viz --here' runs in its own terminal, and Ctrl-C there stops it." ;;
+      update) echo "The dashboard here comes with agentbox: 'agentbox update' updates it." ;;
+      *) viz_here "$browser" ;;
+    esac
+    return 0
+  fi
   case "$action" in
     stop)
       if r "tmux kill-session -t agentviz 2>/dev/null"; then echo "agentviz stopped on the server."
@@ -585,9 +665,8 @@ cmd_viz() {
       return 0 ;;
     update)
       viz_install
-      r "tmux kill-session -t agentviz 2>/dev/null" || true
       viz_running
-      echo "agentviz updated. Open it with: agentbox viz"
+      echo "The dashboard is updated on the server. Open it with: agentbox viz"
       return 0 ;;
   esac
   local_port_open "$AGENTVIZ_LOCAL_PORT" \
@@ -675,6 +754,7 @@ cmd_pull() {
 cmd_update() {
   git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1 || die "this copy isn't a git checkout; reinstall agentbox to update it."
   git -C "$HERE" pull --ff-only --quiet && echo "agentbox $(bash "$HERE/agentbox" version)"
+  if [ -n "$AGENTBOX_HOST" ]; then echo "The server has its own copy: 'agentbox viz update' sends it this one."; fi
 }
 
 case "${1:-help}" in

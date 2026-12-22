@@ -1,0 +1,29 @@
+Extra end-to-end checks, run by tests/e2e.sh after its core checks and before "All checks
+passed.". Each *.sh file here is one part. They run in name order (a "10-" style prefix sets
+the order), each sourced in the same shell as e2e.sh, so a part is plain bash with no #! line
+needed, and with set -euo pipefail on: any failing command ends the whole run.
+
+  E2E_PARTS="browser services"   only these parts (by file name, without .sh or an NN- prefix)
+  E2E_PARTS=none                 no parts; the core always runs
+
+What a part can use:
+  check "what" cmd args...   run cmd; prints "ok what", or "FAIL what" and stops the run
+  ok / fail "what"           the same, by hand
+  on "shell code"            run on the server container as root; as_agent: as the user agent
+  ab args...                 agentbox on the project ("$AB" -C "$P" args...)
+  at_exit "shell code"       run at the end, even after a failure: stop what the part started
+                             (by PID or process group, never pkill -f), remove what it made
+
+  $AB     this checkout's agentbox script        $P     the project (also the current folder)
+  $W      the run's temp folder; put files here  $S     the project's extra synced folder
+  $HOME   a temp home inside $W (never yours)    $KEY   the project's Claude memory key
+  $NAME   the server's container name            $PORT  its SSH port on 127.0.0.1
+  $VPORT  the first local dashboard port: the core uses $VPORT to $VPORT+4; a part takes
+          its own ports from $VPORT+10 up, ten per part, and says which in a comment
+
+The server container is Ubuntu 24.04 with sshd, rsync, tmux, python3 and sudo, plus a fake
+claude in ~/.local/bin that prints its arguments. By the time the parts run, the project has
+been pushed and pulled, agentbox and its dashboard are installed on the server (in
+~/.local/share/agentbox, with launchers in ~/.local/bin), and nothing is left running there.
+The environment points agentbox at the container: AGENTBOX_HOST, AGENTBOX_PORT, AGENTBOX_KEY,
+AGENTBOX_USER=root and AGENTBOX_SSH_OPTS. The core checks are in e2e.sh itself.

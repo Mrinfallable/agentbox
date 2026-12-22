@@ -4,8 +4,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/Mrinfallable/agentbox/main/install.sh | bash
 #   or, from a clone:  ./install.sh
 #
-# Puts an `agentbox` command in ~/.local/bin (override with AGENTBOX_BIN). Run from a clone,
-# it points at that clone; otherwise the repo is cloned to ~/.local/share/agentbox first.
+# Puts an `agentbox` command in ~/.local/bin (override with AGENTBOX_BIN), and next to it
+# `agentviz` and `workflows`, the dashboard that comes with agentbox (only where no other
+# program has those names). Run from a clone, they point at that clone; otherwise the repo is
+# cloned to ~/.local/share/agentbox first.
 set -euo pipefail
 
 REPO="${AGENTBOX_REPO:-https://github.com/Mrinfallable/agentbox.git}"
@@ -30,12 +32,10 @@ else
   echo "Downloading to $DIR"; git clone --quiet --depth 1 "$REPO" "$DIR"
 fi
 
-chmod 755 "$DIR/agentbox"
-mkdir -p "$BIN"
-ln -sfn "$DIR/agentbox" "$BIN/agentbox"
-echo "Installed $BIN/agentbox"
+bash "$DIR/lib/launchers.sh" "$DIR" "$BIN"
 case ":$PATH:" in
   *":$BIN:"*) ;;
   *) echo "Add $BIN to your PATH, e.g.: echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.bashrc" ;;
 esac
 echo "Next, in your project's folder: agentbox init"
+echo "To watch the agents on this computer: agentbox viz --here (browser) or agentbox watch --here (terminal)."

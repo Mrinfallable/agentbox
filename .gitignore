@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# Snapshots from viz/tools/snapshot_fixture.py hold your transcripts. Never commit them.
+viz/static/fixture/
