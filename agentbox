@@ -56,6 +56,7 @@ PYTHON_VENVS=(); NODE_DIRS=(); CLAUDE_EXTRA=(); COPY_CLAUDE_HOOKS=no; SYNC_CLAUD
 NODE_MAJOR=22; INSTALL_CHROME=yes; INSTALL_DOCKER=yes; FIREWALL=yes; TIMEZONE=""
 SESSION_NAME=""; BACKUP_DIR=""; SERVER_NOTES=""
 INSTALL_AGENTVIZ=yes; AGENTVIZ_PORT=7788; AGENTVIZ_LOCAL_PORT=17788
+SERVICES=()   # dev servers kept running on the server: "name|folder|command" (agentbox services)
 GLOBAL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/agentbox/config"
 PROJECT_CONF="$ROOT/.agentbox.conf"
 # Settings from before the dashboard (agentviz) became part of agentbox: say so, then carry on.
@@ -391,8 +392,11 @@ if python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urlli
 fi
 echo "Server time $(date '+%Y-%m-%d %H:%M %Z') · load $(cut -d' ' -f1-3 /proc/loadavg) · memory free $(free -h | awk '/Mem:/{print $7}') · disk free $(df -h "$HOME" | awk 'NR==2{print $4}')"
 [ -f "$HOME/.agentbox/unpulled-$KEY" ] && echo "This project has results waiting to be pulled (session started $(cat "$HOME/.agentbox/unpulled-$KEY"))."
-if ! tmux ls >/dev/null 2>&1; then echo "No sessions running."; exit 0; fi
-for s in $(tmux ls -F '#S'); do
+# This project's dev servers (agentbox services), one line each; their sessions aren't listed below.
+[ -f "$HOME/.agentbox/services.sh" ] && bash "$HOME/.agentbox/services.sh" brief "$KEY"
+sessions="$(tmux ls -F '#S' 2>/dev/null | grep -v '^svc-')"
+if [ -z "$sessions" ]; then echo "No sessions running."; exit 0; fi
+for s in $sessions; do
   echo; echo "== session $s"
   tmux capture-pane -p -t "$s" | grep -v '^[[:space:]]*$' | tail -15
 done
@@ -757,6 +761,327 @@ cmd_update() {
   if [ -n "$AGENTBOX_HOST" ]; then echo "The server has its own copy: 'agentbox viz update' sends it this one."; fi
 }
 
+# ---------------------------------------------------------------- dev servers ----------
+# agentbox services: the project's dev servers, kept running on the server, each in a tmux
+# session named svc-<project id>-<name>, started again after a crash and after a reboot.
+# lib/services.sh does the work there; each command sends it to ~/.agentbox/services.sh first,
+# so the server always runs this version's.
+
+svc_id() {  # short, the same for this folder everywhere, and fit for a tmux session name
+  local b crc
+  b="$(basename "$ROOT" | sed 's/[^A-Za-z0-9_-]/-/g' | cut -c1-16)"
+  crc="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+  printf '%s-%06x' "${b:-p}" $((crc % 16777216))
+}
+
+SVC_SPECS=()
+svc_specs() {  # SERVICES, checked, with each folder made absolute, into SVC_SPECS
+  local e name rest dir cmd seen=" "
+  SVC_SPECS=()
+  for e in "${SERVICES[@]}"; do
+    [[ "$e" == *"|"*"|"* ]] || die "each SERVICES entry is \"name|folder|command\", and this one isn't: $e"
+    [[ "$e" != *$'\n'* ]] || die "each SERVICES entry is one line, and this one isn't: ${e%%$'\n'*}…"
+    name="${e%%|*}"; rest="${e#*|}"; dir="${rest%%|*}"; cmd="${rest#*|}"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] \
+      || die "the service name '$name' (in SERVICES) can have letters, digits, - and _, up to 32 of them."
+    [[ "$seen" != *" $name "* ]] || die "two services in SERVICES are called '$name'."
+    [ -n "${cmd//[[:space:]]/}" ] || die "the service '$name' (in SERVICES) has no command."
+    seen+="$name "
+    if [ -z "$dir" ] || [ "$dir" = . ]; then dir="$ROOT"; else dir="$(abspath "${dir%/}")"; fi
+    SVC_SPECS+=("$name|$dir|$cmd")
+  done
+}
+
+svc_call() {  # ACTION [ARG...]: send services.sh, record this project's services there, do ACTION
+  local cols=0                                    # 0: not a terminal, so long lines stay whole
+  [ ! -t 1 ] || cols="$(tput cols 2>/dev/null || echo 100)"
+  r "mkdir -p \"\$HOME/.agentbox\" && cat > \"\$HOME/.agentbox/services.sh.new\" && mv -f \"\$HOME/.agentbox/services.sh.new\" \"\$HOME/.agentbox/services.sh\" && bash \"\$HOME/.agentbox/services.sh\" project $(qa "$KEY_NAME" "$ROOT" "$(svc_id)" "$cols" "${SVC_SPECS[@]}") -- $(qa "$@")" < "$LIB/services.sh"
+}
+
+svc_usage() {
+  cat <<'EOF'
+agentbox services                    this project's dev servers on the server: running or not, port, last log line
+agentbox services start [NAME...]    start them (all, or the ones named); a crash or a reboot doesn't stop them
+agentbox services stop [NAME...]     stop them; they stay stopped, after a reboot too
+agentbox services restart [NAME...]  stop and start them, e.g. after you change SERVICES
+agentbox services logs NAME [-f]     the end of one's output; -f keeps following it (Ctrl-C stops)
+Set them up in .agentbox.conf: SERVICES=("name|folder|command" ...). The folder is relative to
+the project; the command runs there in a login shell. Bind them to 127.0.0.1.
+EOF
+}
+
+cmd_services() {
+  local action="${1:-list}" follow=no a names=() path
+  [ $# -eq 0 ] || shift
+  case "$action" in
+    list|ls) [ $# -eq 0 ] || die "agentbox services lists them all; it takes no names."; action=list ;;
+    start|stop|restart) ;;
+    logs)
+      for a in "$@"; do
+        case "$a" in -f|--follow) follow=yes ;; -*) die "unknown option $a (agentbox services logs NAME [-f])" ;; *) names+=("$a") ;; esac
+      done
+      [ "${#names[@]}" -eq 1 ] || die "which service? agentbox services logs NAME [-f]"
+      set -- "${names[0]}" ;;
+    help|-h|--help) svc_usage; return 0 ;;
+    *) die "unknown command 'services $action' (try: agentbox services help)" ;;
+  esac
+  svc_specs
+  case "$action" in
+    list)
+      echo "Dev servers for $ROOT on the server:"
+      svc_call list
+      echo
+      if [ "${#SVC_SPECS[@]}" -eq 0 ]; then
+        echo "To keep dev servers running there, list them in SERVICES in $PROJECT_CONF, e.g."
+        echo '  SERVICES=("web|backend|.venv/bin/python manage.py runserver 127.0.0.1:8000")'
+        echo "then: agentbox services start"
+      else
+        echo "agentbox services start|stop|restart [NAME...]; their output: agentbox services logs NAME [-f]"
+        echo "Open one: VS Code's Ports panel (agentbox vscode), or here with agentbox tunnel PORT"
+      fi ;;
+    logs)
+      if [ "$follow" = no ]; then svc_call logs "$1"; return; fi
+      path="$(svc_call logpath "$1")" || exit 1
+      echo "Following $1's output (Ctrl-C stops)."
+      if [ -t 0 ] && [ -t 1 ]; then rt "tail -n 40 -F $(q "$path")"; else r "tail -n 40 -F $(q "$path")"; fi ;;
+    *)
+      case "$action" in start) a=Starting ;; stop) a=Stopping ;; *) a=Restarting ;; esac
+      note "$a this project's services on the server"
+      svc_call "$action" "$@" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- VS Code --------------
+# agentbox vscode: VS Code on this computer, working on the server (Remote-SSH).
+# agentbox vscode tunnel: VS Code in a browser on any computer (vscode.dev), through a tunnel
+# the server keeps open with VS Code's own command-line tool.
+
+lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+ssh_alias() {  # $1 is a Host name in the ssh config $2: listed there, or ssh maps it elsewhere
+  local h hn
+  [ -f "$2" ] || return 1
+  h="$(lc "$1")"
+  awk -v h="$h" '{ sub(/^[ \t]+/, ""); n = split($0, w, /[ \t=]+/)
+      if (tolower(w[1]) == "host") for (i = 2; i <= n; i++) { p = w[i]; gsub(/"/, "", p); if (tolower(p) == h) f = 1 } }
+    END { exit !f }' "$2" && return 0
+  # An Include, or a pattern with a HostName (Host *.internal ...).
+  hn="$(ssh -G -F "$2" "$1" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')"
+  [ -n "$hn" ] && [ "$(lc "$hn")" != "$h" ]
+}
+
+vscode_block() {  # write, or bring up to date, agentbox's Host block for $2 in the ssh config $1
+  local cfg="$1" name="$2" k out
+  {
+    echo "# >>> agentbox $name"
+    echo "# Written by 'agentbox vscode' for VS Code (Remote-SSH): your agentbox server. Running it again replaces this block."
+    echo "Host $name"
+    echo "  HostName $AGENTBOX_HOST"
+    [ -z "$AGENTBOX_USER" ] || echo "  User $AGENTBOX_USER"
+    [ -z "$AGENTBOX_PORT" ] || echo "  Port $AGENTBOX_PORT"
+    if [ -f "$AGENTBOX_KEY" ]; then
+      k="$AGENTBOX_KEY"; [[ "$k" != *" "* ]] || k="\"$k\""
+      echo "  IdentityFile $k"; echo "  IdentitiesOnly yes"
+    fi
+    echo "  ServerAliveInterval 15"
+    echo "  ServerAliveCountMax 4"
+    echo "# <<< agentbox $name"
+  } > "$TMPD/vscode-block"
+  [ -d "$(dirname "$cfg")" ] || mkdir -p -m 700 "$(dirname "$cfg")"
+  out="$(python3 - "$cfg" "$name" "$TMPD/vscode-block" <<'PY'
+import os, re, shutil, sys, time
+path, name, block = sys.argv[1], sys.argv[2], open(sys.argv[3]).read()
+real = os.path.realpath(path)            # a symlinked config: change the file it points to
+exists = os.path.exists(real)
+text = open(real).read() if exists else ''
+lines = text.splitlines(keepends=True)
+start, end = f'# >>> agentbox {name}', f'# <<< agentbox {name}'
+s = next((i for i, l in enumerate(lines) if l.strip() == start), None)
+e = next((i for i, l in enumerate(lines) if s is not None and i > s and l.strip() == end), None)
+ours = s is not None and e is not None
+for l in (lines[:s] + lines[e + 1:] if ours else lines):
+    w = [x.strip('"').lower() for x in re.split(r'[ \t=]+', l.strip())]
+    if w and w[0] == 'host' and name.lower() in w[1:]:
+        print('taken')
+        sys.exit()
+if ours:
+    new = ''.join(lines[:s]) + block + ''.join(lines[e + 1:])
+else:
+    # Before the first Host or Match: ssh takes the first value it finds, so a "Host *" further
+    # down can't override these. Lines above that apply to every host, so they stay first.
+    k = next((i for i, l in enumerate(lines) if re.match(r'\s*(host|match)\b', l, re.I)), None)
+    if k is not None:
+        new = ''.join(lines[:k]) + block + '\n' + ''.join(lines[k:])
+    else:
+        new = text + ('\n' if text and not text.endswith('\n') else '') + ('\n' if text.strip() else '') + block
+if new == text:
+    print('unchanged')
+    sys.exit()
+backup = ''
+if exists:
+    backup = real + time.strftime('.agentbox-backup-%Y%m%d-%H%M%S')
+    n = 1
+    while os.path.exists(backup):
+        n += 1
+        backup = real + time.strftime('.agentbox-backup-%Y%m%d-%H%M%S') + f'-{n}'
+    shutil.copy2(real, backup)
+tmp = real + '.agentbox-new'
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+    f.write(new)
+os.chmod(tmp, 0o600)
+os.replace(tmp, real)
+print('changed:' + backup if exists else 'created')
+PY
+)" || die "couldn't update $cfg (the message above says why)."
+  case "$out" in
+    unchanged) echo "$cfg already has agentbox's entry for $name, as it should be." ;;
+    created)   echo "Wrote $cfg with a Host entry for the server: $name." ;;
+    changed:*) echo "Added the Host entry $name to $cfg (the file as it was: ${out#changed:})." ;;
+    taken)     die "$cfg already has a Host $name entry of its own. Choose another name (agentbox vscode OTHERNAME), or set AGENTBOX_HOST=\"$name\" to use that entry." ;;
+  esac
+  if [ -n "${AGENTBOX_SSH_OPTS:-}" ]; then
+    echo "Note: AGENTBOX_SSH_OPTS ($AGENTBOX_SSH_OPTS) isn't in the entry. If the server needs those options, add them to it by hand."
+  fi
+}
+
+cmd_vscode() {
+  case "${1:-}" in
+    tunnel) shift; vscode_tunnel "$@"; return ;;
+    help|-h|--help)
+      echo "agentbox vscode [NAME]          VS Code on this computer, on the server (Remote-SSH); NAME is the ~/.ssh/config Host to use (default agentbox)"
+      echo "agentbox vscode tunnel [NAME]   VS Code in a browser on any computer (vscode.dev), through a tunnel the server keeps open"
+      return 0 ;;
+    -*) die "unknown option $1 (agentbox vscode [NAME], or agentbox vscode tunnel [NAME])" ;;
+  esac
+  [ $# -le 1 ] || die "one name at most: agentbox vscode [NAME]"
+  [ -n "$AGENTBOX_HOST" ] || die "no server is set (AGENTBOX_HOST). agentbox vscode connects VS Code on the computer you sit at to your server, so run it there. For VS Code in a browser on any computer: agentbox vscode tunnel."
+  local cfg="$HOME/.ssh/config" name="${1:-agentbox}" u p
+  if ssh_alias "$AGENTBOX_HOST" "$cfg"; then
+    name="$AGENTBOX_HOST"
+    echo "$cfg already has a Host entry for $name: VS Code can use it as it is, so nothing was written."
+    u="$(ssh -G -F "$cfg" "$name" 2>/dev/null | awk '$1 == "user" {print $2; exit}')"
+    p="$(ssh -G -F "$cfg" "$name" 2>/dev/null | awk '$1 == "port" {print $2; exit}')"
+    if [ -n "$AGENTBOX_USER" ] && [ "$u" != "$AGENTBOX_USER" ]; then
+      echo "Note: that entry logs in as $u, and agentbox as $AGENTBOX_USER. For VS Code to see the same files, add \"User $AGENTBOX_USER\" to it."
+    fi
+    if [ -n "$AGENTBOX_PORT" ] && [ "$p" != "$AGENTBOX_PORT" ]; then
+      echo "Note: that entry connects on port $p, and agentbox on $AGENTBOX_PORT: add \"Port $AGENTBOX_PORT\" to it."
+    fi
+  else
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "'$name' can't be a Host name: use letters, digits, ., - and _."
+    vscode_block "$cfg" "$name"
+  fi
+  echo
+  echo "Then, in VS Code on this computer:"
+  echo "  1. Install the \"Remote - SSH\" extension (in the Extensions panel; it's Microsoft's)."
+  echo "  2. Press F1, run \"Remote-SSH: Connect to Host...\" and pick $name."
+  echo "  3. Open the folder $ROOT (File > Open Folder...)."
+  echo "Or, from a terminal here: code --remote ssh-remote+$name $(printf '%q' "$ROOT")"
+  echo "VS Code's terminal then runs on the server, and its Ports panel opens your dev servers (agentbox services)."
+}
+
+tunnel_name() {  # what VS Code takes as a tunnel's name: a-z, 0-9 and -, at most 20
+  local n
+  n="$(lc "$1" | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//')"
+  n="${n:0:20}"; echo "${n%-}"
+}
+
+vscode_tunnel() {
+  local name="" a clean st installed tname signed url
+  for a in "$@"; do
+    case "$a" in
+      -*) die "unknown option $a (agentbox vscode tunnel [NAME])" ;;
+      *) [ -z "$name" ] || die "one name at most: agentbox vscode tunnel [NAME]"; name="$a" ;;
+    esac
+  done
+  local given="$name"
+  if [ -z "$name" ]; then   # a name you gave the server (a Host alias), else the server's own
+    if [ -n "$AGENTBOX_HOST" ] && [[ "$AGENTBOX_HOST" != *[.:]* ]] && [ "$AGENTBOX_HOST" != localhost ]; then name="$AGENTBOX_HOST"
+    else name="$(r 'hostname -s 2>/dev/null || hostname' 2>/dev/null || true)"; fi
+  fi
+  clean="$(tunnel_name "$name")"; [ -n "$clean" ] || clean=agentbox
+  [ "$clean" = "$name" ] || echo "The tunnel's name: $clean (VS Code takes a-z, 0-9 and -, at most 20 of them)."
+
+  note "VS Code's command-line tool on the server (~/.local/bin/code)"
+  r 'bash -s' <<'REMOTE'
+set -euo pipefail
+bin="$HOME/.local/bin"; code="$bin/code"
+is_cli() { "$1" --version 2>/dev/null | grep -q '^code [0-9]' && "$1" tunnel --help >/dev/null 2>&1; }
+if [ -e "$code" ]; then
+  if is_cli "$code"; then echo "   already installed: $("$code" --version | head -1)"; exit 0; fi
+  echo "$code is another program, not VS Code's command-line tool. Move it aside, then run agentbox vscode tunnel again." >&2
+  exit 1
+fi
+case "$(uname -m)" in
+  x86_64|amd64) os=cli-alpine-x64 ;;
+  aarch64|arm64) os=cli-alpine-arm64 ;;
+  *) echo "VS Code's command-line tool isn't made for this server's processor ($(uname -m))." >&2; exit 1 ;;
+esac
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+url="https://code.visualstudio.com/sha/download?build=stable&os=$os"
+echo "   downloading it from code.visualstudio.com ($os)"
+if command -v curl >/dev/null; then fetch() { curl -fsSL --retry 2 -o "$2" "$1"; }
+else fetch() { python3 -c 'import shutil, sys, urllib.request; shutil.copyfileobj(urllib.request.urlopen(sys.argv[1], timeout=120), open(sys.argv[2], "wb"))' "$1" "$2"; }; fi
+fetch "$url" "$tmp/cli.tar.gz" || { echo "Couldn't download it. Does the server reach code.visualstudio.com?" >&2; exit 1; }
+mkdir "$tmp/x"
+if ! { tar -xzf "$tmp/cli.tar.gz" -C "$tmp/x" && [ -f "$tmp/x/code" ] && is_cli "$tmp/x/code"; }; then
+  echo "The download wasn't the working 'code' program it should be. Try again later." >&2; exit 1
+fi
+mkdir -p "$bin"
+install -m 755 "$tmp/x/code" "$code.agentbox-new" && mv -f "$code.agentbox-new" "$code"
+echo "   installed: $("$code" --version | head -1)"
+REMOTE
+
+  # What the server has already: {"tunnel":…,"service_installed":…}, then whether it's signed in.
+  st="$(r '"$HOME/.local/bin/code" tunnel status 2>/dev/null | head -1; "$HOME/.local/bin/code" tunnel user show >/dev/null 2>&1 && echo signed-in || echo signed-out')" || true
+  read -r installed tname < <(printf '%s\n' "$st" | head -1 | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.readline())
+except ValueError:
+    d = {}
+t = d.get("tunnel") if isinstance(d.get("tunnel"), dict) else {}
+print("yes" if d.get("service_installed") else "no", t.get("name") or "-")') || true
+  signed="$(printf '%s\n' "$st" | tail -1)"
+  if [ "$installed" = yes ] && [ "$signed" = signed-in ] && { [ -z "$given" ] || [ "$tname" = "$clean" ]; }; then
+    [ "$tname" = - ] || clean="$tname"
+    echo "   the tunnel is already set up on the server, as a service (to start over: agentbox ssh '~/.local/bin/code tunnel service uninstall')"
+  elif [ -n "${AGENTBOX_TUNNEL_DRYRUN:-}" ]; then
+    echo "would run on the server, in this terminal: code tunnel user login --provider github; loginctl enable-linger; code tunnel service install --name $clean"
+  else
+    note "Signing in and starting the tunnel (it asks you a few things: answer them here)"
+    rt "bash -c $(q "$(vscode_tunnel_steps)") vscode-tunnel $(q "$clean")" \
+      || die "the tunnel isn't set up (the messages above say why). Run agentbox vscode tunnel again once that's fixed."
+  fi
+  url="https://vscode.dev/tunnel/$clean$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$ROOT")"
+  echo
+  echo "VS Code in a browser, from any computer: $url"
+  echo "Sign in there with the same GitHub account. The tunnel keeps running on the server when you log out, and starts again when it restarts."
+}
+
+vscode_tunnel_steps() {  # run on the server in the user's terminal: $1 is the tunnel's name
+  cat <<'STEPS'
+set -e
+export PATH="$HOME/.local/bin:$PATH"
+name="$1"; user="$(id -un)"
+if code tunnel user show >/dev/null 2>&1; then
+  echo "== Already signed in to VS Code's tunnels: $(code tunnel user show 2>/dev/null | head -1)"
+else
+  echo "== Step 1 of 2: sign in with GitHub"
+  echo "   Open the address it prints on any device, type in the code it shows, and approve it."
+  code tunnel user login --provider github
+fi
+echo
+echo "== Step 2 of 2: the tunnel as a service, so it keeps going after you log out and after a restart"
+if command -v loginctl >/dev/null && [ ! -e "/var/lib/systemd/linger/$user" ]; then
+  echo "   letting $user's services run while nobody is logged in (loginctl enable-linger $user)"
+  if [ "$(id -u)" = 0 ]; then loginctl enable-linger "$user"; else sudo -n loginctl enable-linger "$user"; fi
+fi
+echo "   The first time, VS Code asks you to accept the license terms of its server: read them and answer."
+code tunnel service install --name "$name"
+STEPS
+}
+
 case "${1:-help}" in
   init)    shift; cmd_init "$@" ;;
   setup)   shift; cmd_setup "$@" ;;
@@ -767,6 +1092,8 @@ case "${1:-help}" in
   status)  shift; cmd_status "$@" ;;
   stop)    shift; cmd_stop "$@" ;;
   tunnel)  shift; cmd_tunnel "$@" ;;
+  services) shift; cmd_services "$@" ;;
+  vscode)  shift; cmd_vscode "$@" ;;
   viz)     shift; cmd_viz "$@" ;;
   watch)   shift; cmd_watch "$@" ;;
   pull)    shift; cmd_pull "$@" ;;
