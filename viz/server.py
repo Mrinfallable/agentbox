@@ -3,10 +3,16 @@
 
     agentviz                  serve http://127.0.0.1:7788/  (or: python3 server.py)
     agentviz --port 7789      another port
+    agentviz --allow-host '*.devtunnels.ms'
+                              also answer to VS Code's forwarded-port addresses (vscode.dev)
 
-The page in static/ polls a small JSON API. The API only reads the transcripts that
-Claude Code writes under ~/.claude/projects, and the server binds loopback only,
-because those transcripts hold source code and secrets.
+The page in static/ polls a small JSON API. Most of it reads the transcripts that Claude
+Code writes under ~/.claude/projects. The Agents view's part (/api/control/*, in
+control.py) also starts, messages and ends Claude Code sessions in tmux, and shows the git
+changes in their folders. So the server binds loopback only and answers only to loopback
+names in the Host header (stopping DNS rebinding), and every POST must carry the token in
+~/.agentbox/dashboard-token (which the page reads from /api/token), as JSON, from no other
+site's page.
 
 The parsing and the state rules belong to the terminal dashboard,
 `workflows`, next to this file. This file imports it and extends its classes. It never
@@ -19,8 +25,10 @@ import builtins
 import codecs
 import ctypes
 import ctypes.util
+import fnmatch
 import glob
 import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import ipaddress
@@ -78,10 +86,10 @@ WRITE_TOOLS = {'Write': ('file_path',), 'Edit': ('file_path',), 'MultiEdit': ('f
                'NotebookEdit': ('notebook_path', 'file_path')}
 
 
-def load_cli(path=CLI_PATH):
+def load_cli(path=CLI_PATH, name='workflows_cli'):
     """The terminal dashboard as a module. It has no .py extension, so name its loader."""
-    loader = importlib.machinery.SourceFileLoader('workflows_cli', path)
-    spec = importlib.util.spec_from_loader('workflows_cli', loader)
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
@@ -91,6 +99,11 @@ try:
     wf = load_cli()
 except (OSError, SyntaxError) as exc:
     sys.exit(f'agentviz: cannot load the terminal dashboard at {CLI_PATH}: {exc}')
+try:
+    # The Agents view's actions, beside this file, loaded by path as the CLI is.
+    control = load_cli(os.path.join(HERE, 'control.py'), 'agentviz_control')
+except (OSError, SyntaxError) as exc:
+    sys.exit(f'agentviz: cannot load control.py beside server.py: {exc}')
 
 
 def r3(x):
@@ -925,6 +938,7 @@ AGENT_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 INTEGER = re.compile(r'^-?[0-9]{1,12}$')
 INLINE_SCRIPT = re.compile(rb'<script\b([^>]*)>(.*?)</script\s*>', re.S | re.I)
 API_CSP = "default-src 'none'; frame-ancestors 'none'"
+MAX_BODY = 1024 * 1024   # the largest POST body (a message is at most 100,000 characters)
 
 
 def page_csp(html):
@@ -942,22 +956,60 @@ def page_csp(html):
             % ''.join(' ' + h for h in hashes))
 
 
-def host_allowed(host):
-    """Only loopback names in the Host header, which stops DNS rebinding: a web page
-    on another site cannot point its own hostname at 127.0.0.1 and read the API."""
-    if not host:
-        return True
+# Extra names the Host header may carry, from --allow-host or AGENTVIZ_ALLOW_HOSTS: shell
+# wildcards such as '*.devtunnels.ms', for VS Code's forwarded ports. None by default.
+ALLOW_HOSTS = []
+
+
+def host_name(host):
+    """The name in a Host header (or an Origin's host), lowercased, without the port."""
     h = host.strip().lower()
     if h.startswith('['):
-        h = h[1:h.find(']')] if ']' in h else h[1:]
-    elif h.count(':') == 1:
-        h = h.split(':', 1)[0]
+        return h[1:h.find(']')] if ']' in h else h[1:]
+    if h.count(':') == 1:
+        return h.split(':', 1)[0]
+    return h
+
+
+def host_allowed(host):
+    """Only loopback names in the Host header, which stops DNS rebinding: a web page
+    on another site cannot point its own hostname at 127.0.0.1 and read the API.
+    The --allow-host patterns are let in too."""
+    if not host:
+        return True
+    h = host_name(host)
     if h in ('localhost', 'localhost.'):
         return True
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
+        pass
+    return any(fnmatch.fnmatchcase(h, p) for p in ALLOW_HOSTS)
+
+
+def allow_host_problem(pattern):
+    """Why an --allow-host pattern can't be used, or None. Its last two parts must be
+    spelled out: '*' or '*.ms' would let any site's page in by DNS rebinding."""
+    p = pattern.strip().lower()
+    if not p or any(c in p for c in '/:@ \t'):
+        return 'give a host name or a pattern such as *.devtunnels.ms (no scheme, port or path)'
+    labels = p.rstrip('.').split('.')
+    if len(labels) < 2 or any(set(lab) & set('*?[]') or not lab for lab in labels[-2:]):
+        return ('too broad: spell out at least the last two parts of the name, '
+                'as in *.devtunnels.ms')
+    return None
+
+
+def origin_allowed(origin):
+    """A browser's Origin header: absent (not a browser's cross-site request), or a page
+    served from an address the Host check lets in."""
+    if origin is None:
+        return True
+    try:
+        u = urlsplit(origin.strip())
+    except ValueError:
         return False
+    return u.scheme in ('http', 'https') and bool(u.netloc) and host_allowed(u.netloc)
 
 
 def etag_matches(header, etag):
@@ -1019,11 +1071,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._handle(head=True)
 
-    def _read_only(self):
-        self._send(405, b'{"error":"agentviz is read-only"}', JSON_TYPE,
-                   extra={'Allow': 'GET, HEAD', 'Content-Security-Policy': API_CSP})
+    def _not_allowed(self):
+        # No OPTIONS either: a cross-site page's preflight fails, so its POST is never sent.
+        self._send(405, b'{"error":"agentviz takes GET, HEAD and POST only"}', JSON_TYPE,
+                   extra={'Allow': 'GET, HEAD, POST', 'Content-Security-Policy': API_CSP})
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _read_only
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_allowed
+
+    def do_POST(self):
+        self._handle(head=False, post=True)
 
     # ── plumbing ──
     def _send(self, status, body, ctype, head=False, extra=None):
@@ -1032,7 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', ctype)
         if status not in (204, 304):
             self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-cache')
+        if 'Cache-Control' not in (extra or {}):
+            self.send_header('Cache-Control', 'no-cache')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Frame-Options', 'DENY')
@@ -1047,15 +1104,21 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body, JSON_TYPE, head,
                    dict({'Content-Security-Policy': API_CSP}, **(extra or {})))
 
-    def _handle(self, head):
+    def _handle(self, head, post=False):
         try:
             if not host_allowed(self.headers.get('Host')):
                 raise ApiError(403, 'agentviz answers only to 127.0.0.1 or localhost')
             url = urlsplit(self.path)
-            if url.path.startswith('/api/'):
+            if post:
+                self._post(url)
+            elif url.path.startswith('/api/control/') or url.path.rstrip('/') == '/api/token':
+                self._control_get(url, head)
+            elif url.path.startswith('/api/'):
                 self._api(url, head)
             else:
                 self._static(url.path, head)
+        except control.ControlError as exc:
+            self._json(exc.status, {'error': exc.message}, head)
         except ApiError as exc:
             self._json(exc.status, {'error': exc.message}, head)
         except OSError:
@@ -1176,6 +1239,75 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, f'no agent {aid} in session {live.id[:8]}')
         return a
 
+    # ── /api/token and /api/control: the Agents view (control.py) ──
+    def _control_get(self, url, head):
+        try:
+            q = parse_qs(url.query, keep_blank_values=True, max_num_fields=32)
+        except ValueError:
+            raise ApiError(400, 'malformed query string')
+        route = url.path.rstrip('/')
+        ctl = self.server.control
+        if route == '/api/token':
+            # Readable only by this dashboard's own page: the Host check stops a rebound
+            # name, and the browser keeps any other site's page from reading the answer.
+            if not ctl.token:
+                raise ApiError(503, f'the dashboard has no token, so its controls are off: {ctl.token_error}')
+            return self._json(200, {'token': ctl.token}, head, {'Cache-Control': 'no-store'})
+        if route == '/api/control/sessions':
+            return self._json(200, ctl.sessions(), head)
+        if route == '/api/control/screen':
+            return self._json(200, ctl.screen(self._one(q, 'name')), head)
+        if route == '/api/control/folders':
+            return self._json(200, {'folders': ctl.folders(fresh=True), 'home': control.home(),
+                                    'next_name': ctl.next_name() if control.tmux_ok() else 'agent-1',
+                                    'tmux': control.tmux_ok(), 'controls': bool(ctl.token),
+                                    'ready_timeout': ctl.ready_timeout,
+                                    'controls_error': ctl.token_error}, head)
+        if route == '/api/control/changes':
+            return self._json(200, ctl.changes(self._one(q, 'folder')), head)
+        if route == '/api/control/diff':
+            return self._json(200, ctl.diff(self._one(q, 'folder'), self._one(q, 'path')), head)
+        raise ApiError(404, f'no such endpoint: {url.path}')
+
+    def _post(self, url):
+        """Every POST runs a command, so before anything else: a page from an allowed
+        address (Origin), a JSON body (an HTML form can't send one), and the token."""
+        ctl = self.server.control
+        if not origin_allowed(self.headers.get('Origin')):
+            raise ApiError(403, "refused: the request came from another site's page")
+        ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+        if ctype != 'application/json':
+            raise ApiError(403, 'refused: the dashboard takes requests as application/json only')
+        if not ctl.token:
+            raise ApiError(503, f'the dashboard has no token, so its controls are off: {ctl.token_error}')
+        given = (self.headers.get('X-Agentbox-Token') or '').encode('utf-8', 'replace')
+        if not hmac.compare_digest(given, ctl.token.encode()):
+            raise ApiError(403, 'refused: the dashboard token is missing or wrong (reload the page)')
+        try:
+            n = int(self.headers.get('Content-Length') or '')
+        except ValueError:
+            raise ApiError(411, 'the request needs a Content-Length')
+        if not 0 <= n <= MAX_BODY:
+            raise ApiError(413, 'the request is too large')
+        try:
+            body = json.loads(self.rfile.read(n).decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(400, 'the request is not JSON')
+        if not isinstance(body, dict):
+            raise ApiError(400, 'the request must be a JSON object')
+        route, name = url.path.rstrip('/'), body.get('name')
+        if route == '/api/control/start':
+            return self._json(200, ctl.start(body.get('folder'), name, body.get('message')))
+        if route == '/api/control/send':
+            return self._json(200, ctl.send(name, body.get('text'), body.get('force') is True))
+        if route == '/api/control/interrupt':
+            return self._json(200, ctl.interrupt(name))
+        if route == '/api/control/key':
+            return self._json(200, ctl.key(name, body.get('key')))
+        if route == '/api/control/end':
+            return self._json(200, ctl.end(name))
+        raise ApiError(404, f'no such endpoint: {url.path}')
+
     # ── static files ──
     def _static(self, path, head):
         try:
@@ -1242,7 +1374,30 @@ def main(argv=None):
     ap.add_argument('--projects', default=wf.PROJECTS,
                     help='the Claude Code projects folder to read (default ~/.claude/projects)')
     ap.add_argument('-v', '--verbose', action='store_true', help='log every request')
+    ap.add_argument('--allow-host', action='append', default=[], metavar='PATTERN',
+                    help="also answer to this name in the Host header: a shell wildcard such "
+                         "as '*.devtunnels.ms', for VS Code's forwarded ports (vscode.dev). "
+                         'Repeatable; AGENTVIZ_ALLOW_HOSTS adds more (space-separated). '
+                         'None by default. The token rule still applies')
+    ap.add_argument('--ready-timeout', type=float, default=None, metavar='SECONDS',
+                    help="how long a new session's first message waits for Claude's message "
+                         f'box (default {control.READY_TIMEOUT:g}, or AGENTVIZ_READY_TIMEOUT)')
     args = ap.parse_args(argv)
+
+    patterns = args.allow_host + (os.environ.get('AGENTVIZ_ALLOW_HOSTS') or '').split()
+    for p in patterns:
+        why = allow_host_problem(p)
+        if why:
+            ap.error(f'--allow-host {p!r}: {why}')
+    ALLOW_HOSTS[:] = sorted({p.strip().lower().rstrip('.') for p in patterns})
+    ready = args.ready_timeout
+    if ready is None:
+        try:
+            ready = float(os.environ.get('AGENTVIZ_READY_TIMEOUT') or control.READY_TIMEOUT)
+        except ValueError:
+            ap.error('AGENTVIZ_READY_TIMEOUT must be a number of seconds')
+    if not 1 <= ready <= 3600:
+        ap.error('--ready-timeout must be between 1 and 3600 seconds')
 
     host = loopback(args.host)
     if host is None:
@@ -1263,12 +1418,17 @@ def main(argv=None):
     except OSError as exc:
         sys.exit(f'agentviz: cannot listen on {host} port {args.port}: {exc.strerror or exc}')
     httpd.hub, httpd.verbose = hub, args.verbose
+    httpd.control = control.Control(wf.PROJECTS, ready)
+    if httpd.control.token_error:
+        log(f'the Agents view can only watch, not start or message sessions: {httpd.control.token_error}')
     threading.Thread(target=hub.loop, name='refresh', daemon=True).start()
     threading.Thread(target=hub.preload, name='preload', daemon=True).start()
     signal.signal(signal.SIGTERM, _sigterm)
     shown = f'[{host}]' if ':' in host else host
     print(f'agentviz: http://{shown}:{args.port}/  (reading {wf.PROJECTS}; Ctrl-C stops)',
           flush=True)
+    if ALLOW_HOSTS:
+        print(f'agentviz: also answering to {" ".join(ALLOW_HOSTS)}', flush=True)
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
