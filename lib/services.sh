@@ -5,11 +5,18 @@
 # before each use; the restart loops and cron run that copy. Debian or Ubuntu, any user.
 #
 #   services.sh project KEY ROOT ID COLUMNS [NAME|FOLDER|COMMAND ...] -- ACTION [ARG...]
-#       record the project's services (its SERVICES setting), then do ACTION:
+#       ACTION with the SERVICES setting of the copy agentbox ran in:
 #       list | start [NAME...] | stop [NAME...] | restart [NAME...] | logs NAME | logpath NAME
+#       Only start and restart record that SERVICES on the server. list, logs and stop only
+#       read it, so looking from a copy whose .agentbox.conf differs (the other side's, while
+#       the two drift apart) changes nothing; stop, all, from a copy with no SERVICES also
+#       forgets the server's, which is how they're taken away for good.
 #   services.sh run KEY NAME      the restart loop, inside the service's tmux session
-#   services.sh boot              start what was running before the server restarted (cron)
+#   services.sh boot              start what was running before the server restarted (cron):
+#                                 the services, and the dashboard (agentbox viz)
 #   services.sh brief KEY         one line per service, for agentbox status
+#   services.sh cron              add the @reboot line if cron is there (for the dashboard)
+#   services.sh tidy              take the @reboot line out if nothing needs it any more
 #
 # What it keeps (KEY is the project's path with every other character a "-", as Claude names it):
 #   ~/.agentbox/services/KEY/project        the project's folder, then its short id
@@ -18,6 +25,8 @@
 #   ~/.agentbox/services/KEY/NAME.restarts  restarts after a crash since the last start
 #   ~/.agentbox/services/KEY/NAME.lastexit  the exit code of the last crash
 #   ~/.agentbox/logs/KEY/NAME.log           its output, trimmed when it passes about 20 MB
+#   ~/.agentbox/agentviz.cmd                the dashboard's command line while it should run
+#                                           (agentbox viz writes it; viz stop removes it)
 #
 # No set -e: a restart loop has to outlive anything that fails inside it.
 set -uo pipefail
@@ -28,6 +37,7 @@ STATE_ROOT="$HOME/.agentbox/services"
 LOG_ROOT="$HOME/.agentbox/logs"
 SELF="$HOME/.agentbox/services.sh"
 CRON_MARK='# agentbox: start services after a reboot'
+VIZ_REC="$HOME/.agentbox/agentviz.cmd"
 LOG_MAX=$((20 * 1024 * 1024))   # trim a log once it is bigger than this...
 LOG_KEEP=$((5 * 1024 * 1024))   # ...down to its last 5 MB
 
@@ -42,20 +52,27 @@ project_id() { sed -n 2p "$STATE_ROOT/$1/project" 2>/dev/null; }
 session_of() { echo "svc-$(project_id "$1")-$2"; }
 has_session() { tmux has-session -t "=$1" 2>/dev/null; }
 
+# The definitions: the server's ~/.agentbox/services/KEY/defs, or, while list and logs show
+# them, VIEW: those and this copy's SERVICES, written nowhere.
+VIEW=""
+defs_file() { if [ -n "$VIEW" ]; then echo "$VIEW"; else echo "$STATE_ROOT/$1/defs"; fi; }
+
 def_of() {  # KEY NAME: sets DIR and CMD from the project's definitions
-  local line rest
-  [ -f "$STATE_ROOT/$1/defs" ] || return 1
+  local line rest f
+  f="$(defs_file "$1")"
+  [ -f "$f" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     [ "${line%%|*}" = "$2" ] || continue
     rest="${line#*|}"; DIR="${rest%%|*}"; CMD="${rest#*|}"
     return 0
-  done < "$STATE_ROOT/$1/defs"
+  done < "$f"
   return 1
 }
 
 names_of() {  # KEY: the defined services, then any others still running from before
   local f n
-  [ -f "$STATE_ROOT/$1/defs" ] && cut -d'|' -f1 "$STATE_ROOT/$1/defs"
+  f="$(defs_file "$1")"
+  [ -f "$f" ] && cut -d'|' -f1 "$f"
   for f in "$STATE_ROOT/$1"/*.state; do
     [ -f "$f" ] || continue
     n="$(basename "$f" .state)"
@@ -321,9 +338,15 @@ cron_ensure() {  # one @reboot line for this user, whatever else the crontab hol
     || echo "  note: couldn't add the @reboot line to your crontab, so the services won't start again after a restart."
 }
 
-cron_tidy() {  # no project has services any more: take the line out
+cron_add() {  # the line, for the dashboard: only if cron is there ('agentbox setup' installs it)
+  command -v crontab >/dev/null || return 0
+  cron_ensure >/dev/null
+}
+
+cron_tidy() {  # no project has services any more, and the dashboard isn't kept: take the line out
   local f cur
   for f in "$STATE_ROOT"/*/defs; do [ -f "$f" ] && return 0; done
+  [ ! -s "$VIZ_REC" ] || return 0
   command -v crontab >/dev/null || return 0
   cur="$(crontab -l 2>/dev/null || true)"
   grep -qF "$CRON_MARK" <<< "$cur" || return 0
@@ -345,6 +368,21 @@ boot() {  # what was running (not stopped on purpose) starts again
     done < <(cut -d'|' -f1 "$d/defs")
     started_report "$key"
   done
+  dashboard_boot
+}
+
+# The dashboard (agentbox viz) ran before the restart, so vscode.dev's forwarded port and the
+# laptop's tunnel find it again: the same command line, so the same port and allowed names.
+dashboard_boot() {
+  local line
+  [ -s "$VIZ_REC" ] || return 0
+  if tmux has-session -t =agentviz 2>/dev/null; then echo "  dashboard: already running"; return 0; fi
+  line="$(head -1 "$VIZ_REC")"
+  if tmux new-session -d -s agentviz "$line > \"\$HOME/.agentbox/agentviz.log\" 2>&1"; then
+    echo "  dashboard: started"
+  else
+    echo "  dashboard: tmux couldn't start it"
+  fi
 }
 
 # ---------------------------------------------------------------- what the user sees ---
@@ -352,7 +390,7 @@ list() {  # KEY COLUMNS (0: don't shorten lines)
   local key="$1" cols="${2:-0}" names=() n w1=4 w2=5 w3=4 rest line
   local -A text port
   mapfile -t names < <(names_of "$key")
-  if [ "${#names[@]}" -eq 0 ]; then echo "No services for this project on the server."; return 0; fi
+  if [ "${#names[@]}" -eq 0 ]; then echo "No services for this project on the server."; return 1; fi
   for n in "${names[@]}"; do
     state_text "$key" "$n"; text[$n]="$TEXT"; port[$n]="$(ports_of "$key" "$n")"
     [ "${#n}" -le "$w1" ] || w1="${#n}"
@@ -378,6 +416,24 @@ brief() {  # KEY: for agentbox status
   done < <(names_of "$key")
 }
 
+# Notes under the list when this copy's SERVICES and the server's definitions differ.
+view_notes() {  # KEY: after list, with VIEW holding this copy's SERVICES ("" for none)
+  local key="$1" real="$STATE_ROOT/$1/defs" mine
+  [ -f "$real" ] || return 0
+  if [ -z "$VIEW" ]; then
+    echo
+    echo "This copy's .agentbox.conf has no SERVICES, so the list shows the ones the server keeps for"
+    echo "this project (set from another copy of it). Nothing on the server was changed. 'agentbox services"
+    echo "stop' from here stops them and forgets them; from a copy that lists them, start and restart use those."
+    return 0
+  fi
+  mine="$(cat "$MINE")"
+  [ "$mine" != "$(cat "$real")" ] || return 0
+  echo
+  echo "Note: SERVICES in this copy's .agentbox.conf differs from what the server keeps for this project"
+  echo "(the list shows both). 'agentbox services start' or 'restart' from here puts this copy's in place."
+}
+
 project() {
   local key="$1" root="$2" id="$3" cols="$4" specs=() action n rc=0 names=() sd
   shift 4
@@ -387,34 +443,25 @@ project() {
   sd="$STATE_ROOT/$key"
   mkdir -p "$sd" "$LOG_ROOT/$key"
   printf '%s\n%s\n' "$root" "$id" > "$sd/project"
-  if [ "${#specs[@]}" -gt 0 ]; then printf '%s\n' "${specs[@]}" > "$sd/defs.new" && mv -f "$sd/defs.new" "$sd/defs"
-  else rm -f "$sd/defs"; cron_tidy; fi
-  forget_gone "$key"
   STARTED=()
   case "$action" in
-    list) list "$key" "$cols" ;;
-    start|stop|restart)
-      # All of them: for stop, also any taken out of SERVICES that still run.
-      if [ $# -gt 0 ]; then names=("$@")
-      elif [ "$action" = stop ]; then mapfile -t names < <(names_of "$key")
-      elif [ -f "$sd/defs" ]; then mapfile -t names < <(cut -d'|' -f1 "$sd/defs"); fi
-      if [ "${#names[@]}" -eq 0 ]; then
-        if [ "$action" = stop ]; then echo "  None of this project's services is running."; return 0; fi
-        echo "  This project has no services: list them in SERVICES in its .agentbox.conf."; return 1
+    list|logs|logpath)
+      # Only looking: the server's definitions stay as they are. What's shown is those, plus
+      # this copy's SERVICES that the server hasn't got (not started yet).
+      if [ "${#specs[@]}" -gt 0 ]; then
+        VIEW="$(mktemp)"; MINE="$(mktemp)"
+        trap 'rm -f "$VIEW" "$MINE"' EXIT
+        printf '%s\n' "${specs[@]}" > "$MINE"
+        local have=""
+        [ ! -f "$sd/defs" ] || have="$(cut -d'|' -f1 "$sd/defs")"
+        { [ ! -f "$sd/defs" ] || cat "$sd/defs"
+          for n in "${specs[@]}"; do grep -qxF -- "${n%%|*}" <<< "$have" || printf '%s\n' "$n"; done
+        } > "$VIEW"
       fi
-      for n in "${names[@]}"; do
-        case "$action" in
-          start) start_one "$key" "$n" || rc=1 ;;
-          stop) stop_one "$key" "$n" || rc=1 ;;
-          restart)
-            if ! def_of "$key" "$n"; then echo "  $n: there is no service by that name in SERVICES"; rc=1; continue; fi
-            stop_one "$key" "$n" quiet; start_one "$key" "$n" || rc=1 ;;
-        esac
-      done
-      started_report "$key"
-      [ "$action" = stop ] || [ ! -f "$sd/defs" ] || cron_ensure
-      return "$rc" ;;
-    logs|logpath)
+      if [ "$action" = list ]; then
+        list "$key" "$cols" || return 3          # 3: none to show
+        view_notes "$key"; return 0
+      fi
       n="${1:-}"
       if [ -z "$n" ] || ! grep -qxF -- "$n" < <(names_of "$key"); then
         echo "There is no service called '${n}'. This project's: $(names_of "$key" | paste -sd' ' -)" >&2; return 1
@@ -422,6 +469,43 @@ project() {
       if [ "$action" = logpath ]; then echo "$LOG_ROOT/$key/$n.log"; return 0; fi
       if [ ! -s "$LOG_ROOT/$key/$n.log" ]; then echo "$n has no output yet."; return 0; fi
       tail -n "${2:-40}" "$LOG_ROOT/$key/$n.log" ;;
+    start|restart)
+      if [ "${#specs[@]}" -gt 0 ]; then
+        printf '%s\n' "${specs[@]}" > "$sd/defs.new" && mv -f "$sd/defs.new" "$sd/defs"
+      elif [ -f "$sd/defs" ]; then
+        # A copy with no SERVICES (the other side's .agentbox.conf, say) doesn't wipe them.
+        echo "  This copy's .agentbox.conf has no SERVICES, and the server keeps this project's from another"
+        echo "  copy: $(cut -d'|' -f1 "$sd/defs" | paste -sd' ' -). Copy that SERVICES line into this .agentbox.conf,"
+        echo "  or run 'agentbox services $action' from the copy that has it. Nothing was changed."
+        return 1
+      fi
+      forget_gone "$key"
+      if [ $# -gt 0 ]; then names=("$@")
+      elif [ -f "$sd/defs" ]; then mapfile -t names < <(cut -d'|' -f1 "$sd/defs"); fi
+      if [ "${#names[@]}" -eq 0 ]; then
+        echo "  This project has no services: list them in SERVICES in its .agentbox.conf."; return 1
+      fi
+      for n in "${names[@]}"; do
+        if [ "$action" = start ]; then start_one "$key" "$n" || rc=1; continue; fi
+        if ! def_of "$key" "$n"; then echo "  $n: there is no service by that name in SERVICES"; rc=1; continue; fi
+        stop_one "$key" "$n" quiet; start_one "$key" "$n" || rc=1
+      done
+      started_report "$key"
+      [ ! -f "$sd/defs" ] || cron_ensure
+      return "$rc" ;;
+    stop)
+      # All of them: also any taken out of SERVICES that still run.
+      if [ $# -gt 0 ]; then names=("$@"); else mapfile -t names < <(names_of "$key"); fi
+      for n in "${names[@]}"; do stop_one "$key" "$n" || rc=1; done
+      if [ $# -eq 0 ] && [ "${#specs[@]}" -eq 0 ] && [ -f "$sd/defs" ]; then
+        # Stopping them all from a copy that lists none: the way to take them away for good.
+        rm -f "$sd/defs"; forget_gone "$key"; cron_tidy
+        echo "  This copy's .agentbox.conf has no SERVICES, so the server forgot this project's services too:"
+        echo "  they won't start after a restart, and 'agentbox services start' from a copy that lists them adds them again."
+      elif [ "${#names[@]}" -eq 0 ]; then
+        echo "  None of this project's services is running."
+      fi
+      return "$rc" ;;
     *) echo "unknown action $action" >&2; return 2 ;;
   esac
 }
@@ -431,5 +515,7 @@ case "${1:-}" in
   run)     shift; run_loop "$@" ;;
   boot)    boot ;;
   brief)   shift; brief "$@" ;;
-  *) echo "services.sh: project | run | boot | brief (agentbox runs this; see agentbox services)" >&2; exit 2 ;;
+  cron)    cron_add ;;
+  tidy)    cron_tidy ;;
+  *) echo "services.sh: project | run | boot | brief | cron | tidy (agentbox runs this; see agentbox services)" >&2; exit 2 ;;
 esac

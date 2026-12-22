@@ -175,14 +175,15 @@ HOME_REC="$STATE/home-server"                 # holds the date the server became
 RHOME_REC=".agentbox/home-$KEY_NAME"          # the same on the server, from its home folder
 
 # One trip to the server for what a push, a pull or 'home' needs to know: R_HOME (the server
-# user's home folder), R_UNPULLED (when a session started since the last pull) and R_HOMED
-# (since when the server is this project's home), each "" if not.
+# user's home folder), R_UNPULLED (when a session started since the last pull), R_HOMED
+# (since when the server is this project's home) and R_KNOWN (yes: a push, from this computer
+# or another, put the project in the server's projects.list), each "" if not.
 server_facts() {
   local out f
-  out="$(r "mkdir -p .agentbox/backups && chmod 700 .agentbox/backups; printf '%s\n' \"\$HOME\" \"\$(cat .agentbox/unpulled-$KEY_NAME 2>/dev/null)\" \"\$(cat $RHOME_REC 2>/dev/null)\"")" \
+  out="$(r "mkdir -p .agentbox/backups && chmod 700 .agentbox/backups; printf '%s\n' \"\$HOME\" \"\$(cat .agentbox/unpulled-$KEY_NAME 2>/dev/null)\" \"\$(cat $RHOME_REC 2>/dev/null)\" \"\$(grep -qxF -- $(q "$ROOT") .agentbox/projects.list 2>/dev/null && echo yes)\"")" \
     || die "can't reach $AGENTBOX_HOST."
   mapfile -t f <<< "$out"
-  R_HOME="${f[0]:-}"; R_UNPULLED="${f[1]:-}"; R_HOMED="${f[2]:-}"
+  R_HOME="${f[0]:-}"; R_UNPULLED="${f[1]:-}"; R_HOMED="${f[2]:-}"; R_KNOWN="${f[3]:-}"
   [ -n "$R_HOME" ] || die "can't reach $AGENTBOX_HOST."
 }
 home_since() {  # since when the server is home ("" if it isn't); after server_facts
@@ -227,8 +228,10 @@ list_here() {
 #                  and the push says so; it doesn't block.
 #   .git           only its branches, tags, stash and HEAD ($1), not its other files, which
 #                  git rewrites on its own (the index, logs, FETCH_HEAD).
+DRIFT_FILES=no; DRIFT_GIT=no     # what changed_on_server found: files, git refs
 changed_on_server() {
-  local u h rc any=0 out ex refs
+  local u h rc any=0 out ex refs was
+  DRIFT_FILES=no; DRIFT_GIT=no
   for u in "${UNITS[@]}"; do
     h="$(unit_id "$u")"
     [ -f "$STATE/base-$h.txt" ] || continue          # never pushed from here: as before
@@ -240,13 +243,20 @@ changed_on_server() {
     mapfile -t ex < <(pull_excludes "$u")
     retry rsync "${RS[@]}" --list-only -e "$RSH" "${ex[@]}" "$(DEST):$u/" > "$TMPD/server-$h.txt"
     refs=("" "" "")
-    [ "${1:-}" = yes ] && refs=("$STATE/refs-$h.txt" "$TMPD/server-refs-$h.txt" "$TMPD/refs-$h.txt")
+    if [ "${1:-}" = yes ]; then
+      # No record of the refs (the files came by a pull, not a push): this computer's own
+      # stand in, so whatever the server has that this computer hasn't counts.
+      was="$STATE/refs-$h.txt"; [ -f "$was" ] || was="$TMPD/refs-$h.txt"
+      refs=("$was" "$TMPD/server-refs-$h.txt" "$TMPD/refs-$h.txt")
+    fi
     rc=0
     out="$(python3 "$LIB/manifest.py" drift "on the server" "$STATE/base-$h.txt" "$TMPD/server-$h.txt" \
       "$TMPD/base-$h.txt" "${refs[@]}")" || rc=$?
     case "$rc" in
       0|4) ;;
-      3) any=1; echo "-- $u"; printf '%s\n' "$out" ;;
+      3) any=1; echo "-- $u"; printf '%s\n' "$out"
+         if grep -q '^  files ' <<< "$out"; then DRIFT_FILES=yes; fi
+         if grep -q '^  git branches ' <<< "$out"; then DRIFT_GIT=yes; fi ;;
       *) die "couldn't compare $u with the server." ;;
     esac
   done
@@ -395,26 +405,58 @@ home_server() {
   echo "brings a copy here (for offline work or a backup). 'agentbox home laptop' moves the home back here."
 }
 
+# The server's databases (SQLITE_DBS) whose content differs from what this computer last sent
+# or pulled ($STATE/db-*.sha256: a snapshot's fingerprint, lib/dbsnap.py). Prints them; returns
+# 3 if any did. One the server hasn't got doesn't count.
+server_dbs_changed() {
+  local p items=() out line fp path any=0
+  for p in "${SQLITE_DBS[@]}"; do items+=("$(abspath "$p")"); done
+  [ "${#items[@]}" -gt 0 ] || return 0
+  out="$(r "python3 - check $(qa "${items[@]}")" < "$LIB/dbsnap.py")" \
+    || die "couldn't read the server's databases (the message above says why)."
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    fp="${line%% *}"; path="${line#* }"
+    [ "$fp" != "$(cat "$STATE/db-$(unit_id "$path").sha256" 2>/dev/null)" ] || continue
+    [ "$any" = 1 ] || echo "-- databases (SQLITE_DBS), changed on the server since this computer last had them"
+    any=1; echo "    $path"
+  done <<< "$out"
+  [ "$any" = 0 ] || return 3
+}
+
 home_laptop() {
   need_host; check_rsync
-  local rc=0
-  r "rm -f $RHOME_REC" || rc=$?
-  rm -f "$HOME_REC"
+  local other rc=0 u missing=no
+  other="$(r "cat $RHOME_REC 2>/dev/null; true")" || rc=$?
   if [ "$rc" != 0 ]; then
+    rm -f "$HOME_REC"
     echo "home: laptop (on this computer; the server couldn't be reached to tell it too)"
     echo "If the server comes back, run 'agentbox home laptop' again: until it knows, a push from any computer refuses."
     return 0
   fi
-  echo "home: laptop"
-  echo "You edit here again, and 'agentbox push' sends the project to the server."
-  local has=yes u
-  for u in "${UNITS[@]}"; do [ -f "$STATE/base-$(unit_id "$u").txt" ] || has=no; done
-  if [ "$has" = yes ]; then
-    list_here
-    if ! changed_on_server yes; then
-      echo "The server has the changes above, which this computer hasn't got: run 'agentbox pull --apply' before you edit here."
-    fi
+  if [ -z "$other" ]; then
+    rm -f "$HOME_REC"
+    echo "home: laptop (it was already)"
+    echo "You edit here, and 'agentbox push' sends the project to the server."
+    return 0
   fi
+  # The server is home, so its copy is the one with the work in it: this computer takes over
+  # only once it has all of it (files, commits, databases). Nothing changes until then.
+  for u in "${UNITS[@]}"; do
+    [ -f "$STATE/base-$(unit_id "$u").txt" ] \
+      || die "this computer has no record of a push or pull of $u, so it can't tell whether it has the work done on the server, and the home stays there. Bring the server's copy here first with 'agentbox pull --apply' (while the server is home, that brings everything: files, commits and databases), then run 'agentbox home laptop' again."
+  done
+  note "Checking that this computer has everything the server has"
+  list_here
+  changed_on_server yes || missing=yes
+  server_dbs_changed || missing=yes
+  if [ "$missing" = yes ]; then
+    die "the server has the changes above, which this computer hasn't got, so the home stays on the server. Bring them here first with 'agentbox pull --apply' (while the server is home, that brings everything: files, commits and databases), then run 'agentbox home laptop' again. If a dev server keeps changing a database, stop it first (agentbox services stop)."
+  fi
+  r "rm -f $RHOME_REC" || die "can't reach $AGENTBOX_HOST."
+  rm -f "$HOME_REC"
+  echo "home: laptop"
+  echo "This computer has everything the server had. You edit here again, and 'agentbox push' sends the project to the server."
 }
 
 # ---------------------------------------------------------------- commands -------------
@@ -558,6 +600,12 @@ cmd_push() {
   if [ -n "$R_UNPULLED" ] && [ "$force" != yes ]; then
     die "the server has results for this project that you haven't pulled (session started $R_UNPULLED). Run 'agentbox pull' first, or 'agentbox push --force' to overwrite them."
   fi
+  # A first push sends everything and deletes what isn't here. That is right for a folder new to
+  # the server, but not for one a push already put there: from another computer, or from this
+  # one before its records were lost, work there can't be told from this copy's age.
+  if [ "$R_KNOWN" = yes ] && [ ! -f "$STATE/base-$(unit_id "$ROOT").txt" ] && [ "$force" != yes ]; then
+    die "the server already has $ROOT (a push put it there, from this computer or another), and this computer has no record of a push or pull of it, so a push can't tell your changes from work done there, and nothing was sent. 'agentbox pull' shows how the two copies differ; 'agentbox pull --apply --force' makes this one match the server's (yours go to a backup, with a rollback script), and pushes work as usual after that. Or 'agentbox push --force' sends this copy anyway (what it replaces on the server is saved there first)."
+  fi
 
   note "Recording this computer's files (to tell your edits from the server's when you pull)"
   list_here
@@ -566,7 +614,10 @@ cmd_push() {
   rbk="$R_HOME/.agentbox/backups/$KEY_NAME/$ts"
   if ! changed_on_server yes; then
     if [ "$force" != yes ]; then
-      die "the server's copy changed since the last push or pull (above), and a push would overwrite that, so nothing was sent. Bring the changes here first with 'agentbox pull --apply' (it keeps your own edits), or 'agentbox push --force' to overwrite them (the server's versions are saved there first, in ~/.agentbox/backups/$KEY_NAME/). If they are files the server makes by itself (caches, logs), add them to EXCLUDE or NO_PULL in .agentbox.conf."
+      local how=""
+      [ "$DRIFT_FILES" = no ] || how+=" Bring the server's file changes here first with 'agentbox pull --apply' (it keeps your own edits)."
+      [ "$DRIFT_GIT" = no ] || how+=" A pull doesn't bring commits while this computer is the project's home: push the server's commits to your git host (from a terminal there, or agentbox ssh), then 'git pull' them here, and push again. Or, with no git host: 'agentbox home server', 'agentbox pull --apply' (while the server is home, a pull brings its commits), then 'agentbox home laptop'."
+      die "the server's copy changed since the last push or pull (above), and a push would overwrite that, so nothing was sent.$how Or 'agentbox push --force' overwrites them (the server's versions are saved there first, in ~/.agentbox/backups/$KEY_NAME/). If they are files the server makes by itself (caches, logs), add them to EXCLUDE or NO_PULL in .agentbox.conf."
     fi
     echo "   --force: these are replaced, and saved first on the server"
   fi
@@ -600,6 +651,8 @@ PY
       # A leftover -wal from the server's old copy would be replayed into the new file.
       r "rm -f $(qa "$a-wal" "$a-shm" "$a-journal")"
       retry rsync -z --partial --chmod=F600 -e "$RSH" "$TMPD/db" "$(DEST):$a"
+      # What the server's copy holds now, so 'home laptop' can tell if it changes there.
+      mkdir -p "$STATE"; python3 "$LIB/dbsnap.py" fp "$TMPD/db" > "$STATE/db-$(unit_id "$a").sha256"
       rm -f "$TMPD/db"; echo "   $a"
     done
   fi
@@ -854,51 +907,83 @@ viz_install() {
 VIZ_WAS_RUNNING=no
 # Stop the dashboard's tmux session on the server, and wait (up to 10 s) until its port is
 # free, so what comes next doesn't find the old one still answering. Fails if none ran.
+# Stopped on purpose, it stays stopped after a restart too: its record (agentviz.cmd) goes.
 viz_stop() {
-  r "PORT=$(q "$AGENTVIZ_PORT") bash -c $(q 'tmux kill-session -t agentviz 2>/dev/null || exit 1
+  r "PORT=$(q "$AGENTVIZ_PORT") bash -c $(q 'was="$HOME/.agentbox/agentviz.cmd"
+p="$(sed -n "s/.* --port \([0-9][0-9]*\)\$/\1/p" "$was" 2>/dev/null | head -1)"; [ -z "$p" ] || PORT="$p"
+rm -f "$was"
+[ ! -f "$HOME/.agentbox/services.sh" ] || bash "$HOME/.agentbox/services.sh" tidy >/dev/null 2>&1
+tmux kill-session -t agentviz 2>/dev/null || exit 1
 for i in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || exit 0; sleep 0.25; done')"
 }
 viz_restart() { if [ "$VIZ_WAS_RUNNING" = yes ]; then viz_running; fi; }
 
 # Make sure the dashboard answers on the server; start it in a tmux session if not. One
 # started with other settings (AGENTVIZ_PORT, AGENTVIZ_ALLOW_HOSTS) is started again with these.
-# Prints one word: running, started, missing, busy or failed (then the log).
+# $1 = keep (agentbox viz on the server itself): one that answers is left as it is, and one
+# that ran before (~/.agentbox/agentviz.cmd, as the laptop last started it) starts as it was,
+# with its port and allowed names. Prints a word, running, started, missing, busy or failed
+# (then the log), and the port. It also sends services.sh and adds its @reboot line, which
+# starts the dashboard again after the server restarts.
 viz_ensure() {
-  { printf '%s\n' "$VIZ_CMD"; cat <<'REMOTE'; } | r "PORT=$(q "$AGENTVIZ_PORT") ALLOW=$(q "$AGENTVIZ_ALLOW_HOSTS") bash -s"
+  { printf '%s\n' "$VIZ_CMD"
+    echo 'mkdir -p "$HOME/.agentbox" && cat > "$HOME/.agentbox/services.sh.new" <<'"'AGENTBOX_SERVICES_SH'"
+    cat "$LIB/services.sh"
+    echo 'AGENTBOX_SERVICES_SH'
+    echo 'mv -f "$HOME/.agentbox/services.sh.new" "$HOME/.agentbox/services.sh"'
+    cat <<'REMOTE'
 answers() { python3 -c 'import sys, urllib.request; sys.exit(b"\"sessions\"" not in urllib.request.urlopen("http://127.0.0.1:%s/api/sessions" % sys.argv[1], timeout=3).read())' "$PORT" 2>/dev/null; }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
-# First: an old, separate agentviz may be the one answering. Installing replaces and restarts it.
-viz_cmd agentviz server.py || { echo missing; exit 0; }
-read -ra pats <<< "$ALLOW"                      # read, not a for loop: '*.devtunnels.ms' stays whole
-for p in "${pats[@]}"; do CMD+=(--allow-host "$p"); done
-# Full paths: a tmux server keeps the PATH it started with.
-printf -v line '%q ' "${CMD[@]}"; line+="--port $PORT"
 was="$HOME/.agentbox/agentviz.cmd"              # what the running one was started with
-if answers; then
-  if [ "$(cat "$was" 2>/dev/null)" = "$line" ] || ! tmux has-session -t agentviz 2>/dev/null; then echo running; exit 0; fi
-  tmux kill-session -t agentviz 2>/dev/null
-  for i in $(seq 1 40); do listening || break; sleep 0.25; done
+up() { bash "$HOME/.agentbox/services.sh" cron >/dev/null 2>&1; echo "$1 $PORT"; exit 0; }
+line=""
+if [ "$KEEP" = keep ] && [ -s "$was" ]; then
+  p="$(sed -n 's/.* --port \([0-9][0-9]*\)$/\1/p' "$was" | head -1)"; [ -z "$p" ] || PORT="$p"
+  answers && up running
+  line="$(head -1 "$was")"
+elif [ "$KEEP" = keep ] && answers; then
+  up running
 fi
-if listening; then echo busy; exit 0; fi
+if [ -z "$line" ]; then
+  # First: an old, separate agentviz may be the one answering. Installing replaces and restarts it.
+  viz_cmd agentviz server.py || { echo missing; exit 0; }
+  read -ra pats <<< "$ALLOW"                    # read, not a for loop: '*.devtunnels.ms' stays whole
+  for p in "${pats[@]}"; do CMD+=(--allow-host "$p"); done
+  # Full paths: a tmux server keeps the PATH it started with.
+  printf -v line '%q ' "${CMD[@]}"; line+="--port $PORT"
+  if answers; then
+    if [ "$(cat "$was" 2>/dev/null)" = "$line" ] || ! tmux has-session -t agentviz 2>/dev/null; then up running; fi
+    tmux kill-session -t agentviz 2>/dev/null
+    for i in $(seq 1 40); do listening || break; sleep 0.25; done
+  fi
+fi
+# One whose session just ended may hold the port a moment longer.
+for i in $(seq 1 12); do listening || break; sleep 0.25; done
+if listening; then echo "busy $PORT"; exit 0; fi
 mkdir -p "$HOME/.agentbox"
 tmux kill-session -t agentviz 2>/dev/null || true
 printf '%s\n' "$line" > "$was"
 tmux new-session -d -s agentviz "$line > \"\$HOME/.agentbox/agentviz.log\" 2>&1"
-for i in $(seq 1 40); do answers && { echo started; exit 0; }; sleep 0.25; done
-echo failed; tail -20 "$HOME/.agentbox/agentviz.log" 2>/dev/null
+for i in $(seq 1 40); do answers && up started; sleep 0.25; done
+echo "failed $PORT"; tail -20 "$HOME/.agentbox/agentviz.log" 2>/dev/null
 REMOTE
+  } | r "PORT=$(q "$AGENTVIZ_PORT") ALLOW=$(q "$AGENTVIZ_ALLOW_HOSTS") KEEP=$(q "${1:-}") bash -s"
 }
 
-viz_running() {  # viz_ensure, installing the dashboard first if it's missing
+VIZ_PORT_NOW="$AGENTVIZ_PORT"     # the port the server's dashboard answers on (viz_running)
+viz_running() {  # viz_ensure, installing the dashboard first if it's missing. $1: as viz_ensure's
   local out word
-  out="$(viz_ensure)"; word="$(printf '%s\n' "$out" | head -1)"
-  if [ "$word" = missing ]; then
-    viz_install; out="$(viz_ensure)"; word="$(printf '%s\n' "$out" | head -1)"
+  out="$(viz_ensure "${1:-}")"; read -r word VIZ_PORT_NOW <<< "$(printf '%s\n' "$out" | head -1)"
+  if [ "$word" = missing ] && [ -z "${1:-}" ]; then
+    viz_install; out="$(viz_ensure)"; read -r word VIZ_PORT_NOW <<< "$(printf '%s\n' "$out" | head -1)"
   fi
+  VIZ_PORT_NOW="${VIZ_PORT_NOW:-$AGENTVIZ_PORT}"
   case "$word" in
-    running|started) echo "   agentviz is $word on the server (port $AGENTVIZ_PORT)" ;;
-    busy) die "port $AGENTVIZ_PORT on the server is taken by something else; set AGENTVIZ_PORT to another port." ;;
-    missing) die "the dashboard didn't install on the server (the messages above say why)." ;;
+    running|started) echo "   agentviz is $word on the server (port $VIZ_PORT_NOW)" ;;
+    busy) die "port $VIZ_PORT_NOW on the server is taken by something else; set AGENTVIZ_PORT to another port." ;;
+    missing)
+      [ -z "${1:-}" ] || die "the dashboard isn't installed on this server: run 'agentbox viz update' from your laptop."
+      die "the dashboard didn't install on the server (the messages above say why)." ;;
     *) printf '%s\n' "$out" | sed '1d' >&2; die "agentviz didn't start on the server (its log is above)." ;;
   esac
 }
@@ -977,6 +1062,11 @@ cmd_viz() {
       *) die "unknown option $a (agentbox viz [stop|update] [--here] [--no-browser])" ;;
     esac
   done
+  # No server set, on a machine agentbox pushes projects to: this is the server, and its one
+  # dashboard (the one the laptop's 'agentbox viz' and vscode.dev's Ports panel open) is meant.
+  if [ "$here" = no ] && [ -z "$AGENTBOX_HOST" ] && [ -f "$HOME/.agentbox/projects.list" ]; then
+    viz_on_server "$action" "$browser"; return 0
+  fi
   if [ "$here" = no ] && no_server_here; then here=yes; fi
   if [ "$here" = yes ]; then
     case "$action" in
@@ -1007,6 +1097,24 @@ cmd_viz() {
   forward "$url" "$AGENTVIZ_LOCAL_PORT" "127.0.0.1:$AGENTVIZ_LOCAL_PORT:127.0.0.1:$AGENTVIZ_PORT"
 }
 
+viz_on_server() {  # agentbox viz in a terminal on the server itself. $1: open, stop or update; $2: yes to open a browser
+  ON_SERVER=yes                     # "the server" is this machine: r runs its commands here
+  case "$1" in
+    stop)
+      if viz_stop; then echo "agentviz stopped. It stays stopped after a restart too, until agentbox viz starts it."
+      else echo "agentviz wasn't running."; fi
+      return 0 ;;
+    update) die "'agentbox viz update' is run from your laptop: it sends this server the laptop's agentbox and restarts the dashboard with it." ;;
+  esac
+  viz_running keep
+  local url="http://localhost:$VIZ_PORT_NOW/"
+  echo "agentviz: $url"
+  echo "This is the server's dashboard, the one your laptop's 'agentbox viz' opens too. It keeps running"
+  echo "after you close this terminal, and after a restart ('agentbox viz stop' ends it). In VS Code"
+  echo "(Remote-SSH or vscode.dev), the Ports panel forwards port $VIZ_PORT_NOW to you."
+  if [ "$2" = yes ]; then open_url "$url" || open_elsewhere_hint "$url" "$VIZ_PORT_NOW"; fi
+}
+
 cmd_pull() {
   need_host; check_rsync
   local apply=no force=no a u h rc conflicts=0 nobase=0
@@ -1034,7 +1142,16 @@ cmd_pull() {
     echo "-- $u"
     rc=0; python3 "$LIB/manifest.py" plan "$plan/$h" "$STATE/base-$h.txt" $wins || rc=$?
     case "$rc" in 0) ;; 3) conflicts=1 ;; 4) nobase=1 ;; *) die "couldn't compare $u" ;; esac
+    if [ -n "$since" ] && git_here_too "$u"; then
+      python3 "$LIB/manifest.py" refs "$u" > "$plan/$h.refs-here"
+      r "cd $(q "$u") && python3 - refs ." < "$LIB/manifest.py" > "$plan/$h.refs-server" \
+        || die "couldn't read the git branches of $u on the server."
+      python3 "$LIB/manifest.py" gitplan "$plan/$h.refs-here" "$plan/$h.refs-server"
+    fi
   done
+  if [ -n "$since" ] && [ "${#SQLITE_DBS[@]}" -gt 0 ]; then
+    echo "-- databases (SQLITE_DBS): the server's copies come too, where they differ (yours go to the backup)"
+  fi
   if [ "$apply" != yes ]; then
     echo
     echo "Nothing copied. 'agentbox pull --apply' copies these here, with a backup and a rollback script."
@@ -1068,6 +1185,11 @@ cmd_pull() {
     } >> "$bk/rollback.sh"
     echo "   $u: $(wc -l < "$bk/$h.changed") file(s) updated, $(wc -l < "$bk/$h.new-files") new, $(wc -l < "$bk/$h.removed") removed"
   done
+  if [ -n "$since" ]; then
+    # The server is home: its commits and databases are part of the work, so they come too.
+    for u in "${present[@]}"; do git_here_too "$u" && pull_git "$u" "$bk"; done
+    pull_databases "$bk" "$ts"
+  fi
   echo 'echo "Rolled back. (A pull offers the server'"'"'s changes again.)"' >> "$bk/rollback.sh"
   chmod +x "$bk/rollback.sh"
   if [ "$SYNC_CLAUDE_MEMORY" = yes ] && r "test -d .claude/projects/$KEY_NAME/memory"; then
@@ -1088,6 +1210,93 @@ cmd_pull() {
   fi
 }
 
+# While the server is the project's home, a pull brings its .git and its databases as well as
+# its files: the laptop's copy then has all the work, and 'home laptop' can hand over.
+
+git_here_too() {  # the server has $1/.git, and this computer has a .git folder there or none
+  [ ! -e "$1/.git" ] || [ -d "$1/.git" ] || return 1      # a worktree's .git file: left alone
+  r "test -d $(q "$1/.git")"
+}
+
+pull_git() {  # $1: the folder; $2: the backup folder (rollback.sh is being written there)
+  local u="$1" bk="$2" h; h="$(unit_id "$1")"
+  [ -f "$STATE/refs-$h.txt" ] && cp "$STATE/refs-$h.txt" "$bk/$h.refs-before"
+  # Git's lock files belong to a git command running there; the rest is the repository.
+  retry rsync "${RS[@]}" --delete --backup --backup-dir="$bk/$h.git" --itemize-changes -e "$RSH" \
+    --exclude='*.lock' "$(DEST):$u/.git/" "$u/.git/" > "$bk/$h.git.applied"
+  python3 "$LIB/manifest.py" applied "$bk/$h.git.applied" "$bk/$h.git"
+  # Both sides have the same branches now: the record a push checks the server against.
+  mkdir -p "$STATE"; python3 "$LIB/manifest.py" refs "$u" > "$STATE/refs-$h.txt"
+  {
+    printf '\n# %s\n' "$u/.git"
+    printf 'if [ -d %q ]; then rsync -rlptD %q %q; fi\n' "$bk/$h.git" "$bk/$h.git/" "$u/.git/"
+    printf 'while IFS= read -r f; do [ -n "$f" ] && rm -f -- %q/"$f"; done < %q\n' "$u/.git" "$bk/$h.git.new-files"
+    printf 'while IFS= read -r d; do [ -n "$d" ] && rmdir -- %q/"$d" 2>/dev/null || true; done < %q\n' "$u/.git" "$bk/$h.git.new-dirs"
+    if [ -f "$bk/$h.refs-before" ]; then printf 'cp %q %q\n' "$bk/$h.refs-before" "$STATE/refs-$h.txt"
+    else printf 'rm -f %q\n' "$STATE/refs-$h.txt"; fi
+  } >> "$bk/rollback.sh"
+  echo "   $u/.git: $(wc -l < "$bk/$h.git.changed") file(s) updated, $(wc -l < "$bk/$h.git.new-files") new, $(wc -l < "$bk/$h.git.removed") removed (the server's commits and branches)"
+}
+
+pull_databases() {  # $1: the backup folder (rollback.sh is being written there); $2: the pull's time
+  local bk="$1" rd=".agentbox/pull-db-$2" p items=() out line fp n a id rc
+  [ "${#SQLITE_DBS[@]}" -gt 0 ] || return 0
+  for p in "${SQLITE_DBS[@]}"; do items+=("$(abspath "$p")"); done
+  out="$(r "mkdir -p -m 700 $rd && python3 - export $rd $(qa "${items[@]}")" < "$LIB/dbsnap.py")" \
+    || { r "rm -rf $rd" || true; die "couldn't make snapshots of the server's databases (the message above says why)."; }
+  mkdir -p -m 700 "$TMPD/dbpull"
+  if [ -n "$out" ]; then retry rsync "${RS[@]}" -z -e "$RSH" "$(DEST):$rd/" "$TMPD/dbpull/"; fi
+  r "rm -rf $rd"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    fp="${line%% *}"; line="${line#* }"; n="${line%% *}"; a="${line#* }"; id="$(unit_id "$a")"
+    # Yours to the backup (a consistent snapshot of it), then the server's in its place.
+    rc=0
+    python3 -B - "$LIB" "$TMPD/dbpull/$n" "$a" "$bk/databases$a" "$fp" <<'PY' || rc=$?
+import os, shutil, sys
+sys.path.insert(0, sys.argv[1])
+import dbsnap
+new, dst, saved, want = sys.argv[2:6]
+if os.path.isfile(dst):
+    os.makedirs(os.path.dirname(saved), mode=0o700, exist_ok=True)
+    try:
+        dbsnap.snap(dst, saved)
+    except Exception:              # not a database we can read: keep its bytes as they are
+        shutil.copyfile(dst, saved)
+    os.chmod(saved, 0o600)
+    if dbsnap.fp(saved) == want:   # the same already
+        os.unlink(saved)
+        sys.exit(3)
+    shutil.copymode(dst, new)
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+tmp = dst + '.agentbox-new'
+shutil.copyfile(new, tmp)
+shutil.copymode(new, tmp)
+for x in ('-wal', '-shm', '-journal'):   # the old copy's: they'd be replayed into the new one
+    try:
+        os.unlink(dst + x)
+    except FileNotFoundError:
+        pass
+os.replace(tmp, dst)
+PY
+    case "$rc" in
+      0) ;;
+      3) echo "   $a: the same on both"; printf '%s\n' "$fp" > "$STATE/db-$id.sha256"; continue ;;
+      *) die "couldn't put the server's copy of $a in place (the message above says why)." ;;
+    esac
+    [ -f "$STATE/db-$id.sha256" ] && cp "$STATE/db-$id.sha256" "$bk/db-$id.sha256-before"
+    printf '%s\n' "$fp" > "$STATE/db-$id.sha256"
+    {
+      printf '\n# %s\n' "$a"
+      printf 'rm -f %q %q %q\n' "$a-wal" "$a-shm" "$a-journal"
+      if [ -f "$bk/databases$a" ]; then printf 'cp %q %q\n' "$bk/databases$a" "$a"; else printf 'rm -f %q\n' "$a"; fi
+      if [ -f "$bk/db-$id.sha256-before" ]; then printf 'cp %q %q\n' "$bk/db-$id.sha256-before" "$STATE/db-$id.sha256"
+      else printf 'rm -f %q\n' "$STATE/db-$id.sha256"; fi
+    } >> "$bk/rollback.sh"
+    echo "   $a: the server's copy (yours is in the backup)"
+  done <<< "$out"
+}
+
 cmd_update() {
   if ! git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
     [ "$ON_SERVER" = no ] || die "this is the server's copy of agentbox: 'agentbox viz update', run from your laptop, sends it the laptop's."
@@ -1101,7 +1310,8 @@ cmd_update() {
 # agentbox services: the project's dev servers, kept running on the server, each in a tmux
 # session named svc-<project id>-<name>, started again after a crash and after a reboot.
 # lib/services.sh does the work there; each command sends it to ~/.agentbox/services.sh first,
-# so the server always runs this version's.
+# so the server always runs this version's. Only start and restart change what the server
+# keeps: listing from a copy whose SERVICES differ (the other side's) changes nothing.
 
 svc_id() {  # short, the same for this folder everywhere, and fit for a tmux session name
   local b crc
@@ -1128,7 +1338,7 @@ svc_specs() {  # SERVICES, checked, with each folder made absolute, into SVC_SPE
   done
 }
 
-svc_call() {  # ACTION [ARG...]: send services.sh, record this project's services there, do ACTION
+svc_call() {  # ACTION [ARG...]: send services.sh and this copy's SERVICES, and do ACTION (start and restart record them)
   local cols=0                                    # 0: not a terminal, so long lines stay whole
   [ ! -t 1 ] || cols="$(tput cols 2>/dev/null || echo 100)"
   r "mkdir -p \"\$HOME/.agentbox\" && cat > \"\$HOME/.agentbox/services.sh.new\" && mv -f \"\$HOME/.agentbox/services.sh.new\" \"\$HOME/.agentbox/services.sh\" && bash \"\$HOME/.agentbox/services.sh\" project $(qa "$KEY_NAME" "$ROOT" "$(svc_id)" "$cols" "${SVC_SPECS[@]}") -- $(qa "$@")" < "$LIB/services.sh"
@@ -1165,16 +1375,19 @@ cmd_services() {
   case "$action" in
     list)
       echo "Dev servers for $ROOT on the server:"
-      svc_call list
+      local rc=0
+      svc_call list || rc=$?
       echo
-      if [ "${#SVC_SPECS[@]}" -eq 0 ]; then
-        echo "To keep dev servers running there, list them in SERVICES in $PROJECT_CONF, e.g."
-        echo '  SERVICES=("web|backend|.venv/bin/python manage.py runserver 127.0.0.1:8000")'
-        echo "then: agentbox services start"
-      else
-        echo "agentbox services start|stop|restart [NAME...]; their output: agentbox services logs NAME [-f]"
-        echo "Open one: VS Code's Ports panel (agentbox vscode), or here with agentbox tunnel PORT"
-      fi ;;
+      case "$rc" in
+        3)  # none on the server, and none here
+          echo "To keep dev servers running there, list them in SERVICES in $PROJECT_CONF, e.g."
+          echo '  SERVICES=("web|backend|.venv/bin/python manage.py runserver 127.0.0.1:8000")'
+          echo "then: agentbox services start" ;;
+        0)
+          echo "agentbox services start|stop|restart [NAME...]; their output: agentbox services logs NAME [-f]"
+          echo "Open one: VS Code's Ports panel (agentbox vscode), or here with agentbox tunnel PORT" ;;
+        *) exit "$rc" ;;
+      esac ;;
     logs)
       if [ "$follow" = no ]; then svc_call logs "$1"; return; fi
       path="$(svc_call logpath "$1")" || exit 1
@@ -1204,6 +1417,17 @@ ssh_alias() {  # $1 is a Host name in the ssh config $2: listed there, or ssh ma
   # An Include, or a pattern with a HostName (Host *.internal ...).
   hn="$(ssh -G -F "$2" "$1" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')"
   [ -n "$hn" ] && [ "$(lc "$hn")" != "$h" ]
+}
+
+entry_has_key() {  # the ssh config $1 gives Host $2 the key file $3 (ssh -G: what ssh would use)
+  local k want
+  want="$(cd "$(dirname "$3")" 2>/dev/null && pwd -P)/$(basename "$3")"
+  while IFS= read -r k; do
+    case "$k" in "~/"*) k="$HOME/${k#\~/}" ;; esac
+    [ "$k" = "$3" ] && return 0
+    [ "$(cd "$(dirname "$k")" 2>/dev/null && pwd -P)/$(basename "$k")" = "$want" ] && return 0
+  done < <(ssh -G -F "$1" "$2" 2>/dev/null | sed -n 's/^identityfile //p')
+  return 1
 }
 
 vscode_block() {  # write, or bring up to date, agentbox's Host block for $2 in the ssh config $1
@@ -1295,7 +1519,7 @@ cmd_vscode() {
   local cfg="$HOME/.ssh/config" name="${1:-agentbox}" u p
   if ssh_alias "$AGENTBOX_HOST" "$cfg"; then
     name="$AGENTBOX_HOST"
-    echo "$cfg already has a Host entry for $name: VS Code can use it as it is, so nothing was written."
+    echo "$cfg already has a Host entry for $name, so nothing was written: VS Code connects with that entry as it is."
     u="$(ssh -G -F "$cfg" "$name" 2>/dev/null | awk '$1 == "user" {print $2; exit}')"
     p="$(ssh -G -F "$cfg" "$name" 2>/dev/null | awk '$1 == "port" {print $2; exit}')"
     if [ -n "$AGENTBOX_USER" ] && [ "$u" != "$AGENTBOX_USER" ]; then
@@ -1303,6 +1527,13 @@ cmd_vscode() {
     fi
     if [ -n "$AGENTBOX_PORT" ] && [ "$p" != "$AGENTBOX_PORT" ]; then
       echo "Note: that entry connects on port $p, and agentbox on $AGENTBOX_PORT: add \"Port $AGENTBOX_PORT\" to it."
+    fi
+    # agentbox adds -i AGENTBOX_KEY; VS Code's ssh has only the entry, and with no IdentityFile
+    # in it, only your default keys (~/.ssh/id_*), which the server may not take.
+    if [ -f "$AGENTBOX_KEY" ] && ! entry_has_key "$cfg" "$name" "$AGENTBOX_KEY"; then
+      echo "Note: that entry doesn't name agentbox's key, $AGENTBOX_KEY, which agentbox connects with. VS Code uses"
+      echo "only what the entry says, so if it can't connect (\"Permission denied (publickey)\"), add this line to the entry:"
+      echo "  IdentityFile $AGENTBOX_KEY"
     fi
   else
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "'$name' can't be a Host name: use letters, digits, ., - and _."

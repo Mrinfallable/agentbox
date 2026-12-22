@@ -164,20 +164,51 @@ check "…and it does start again"                run_up "$RUN_P2"
 check "…the log says it was trimmed, and keeps the latest lines" \
   on "head -1 $RUN_LOGS/api.log | grep -q 'log trimmed' && tail -4 $RUN_LOGS/api.log | grep -qF 'starting in $P/src'"
 
+echo "   -- services: looked at from a copy whose SERVICES differ (the other side's, say)"
+RUN_DEFS="/root/.agentbox/services/$KEY/defs"
+RUN_DEFS_SUM="$(on "cksum < $RUN_DEFS")"
+run_conf ''                                           # this copy's .agentbox.conf: no SERVICES
+ab services > "$W/svc-other.out"
+check "the list still shows the server's services, running" run_has "$W/svc-other.out" "^  api +running since "
+check "…says this copy lists none, and that nothing changed" \
+  bash -c "grep -q 'has no SERVICES' '$W/svc-other.out' && grep -q 'Nothing on the server was changed' '$W/svc-other.out'"
+check "…and the server keeps their definitions"  [ "$(on "cksum < $RUN_DEFS")" = "$RUN_DEFS_SUM" ]
+if [ "$RUN_CRON" = yes ]; then
+  check "…and the @reboot line"                  [ "$(run_marks)" = 1 ]
+fi
+ab services logs api > /dev/null
+check "logs from there change nothing either"   [ "$(on "cksum < $RUN_DEFS")" = "$RUN_DEFS_SUM" ]
+RUN_OLD="$(run_pid "$API")"
+on "kill $RUN_OLD"
+check "so a crash still brings api back"         run_up "$RUN_P2"
+check "…as a new process"                        run_new_pid "$API" "$RUN_OLD"
+check "start from that copy: refused, naming the server's services" \
+  run_fails_with "$W/svc-other-start.out" "the server keeps this project's from another" ab services start
+check "…and changing nothing"                   [ "$(on "cksum < $RUN_DEFS")" = "$RUN_DEFS_SUM" ]
+
 echo "   -- services: taken out of SERVICES, then none left"
 run_conf "SERVICES=(\"web||$WEB\")"
+ab services > "$W/svc-list5a.out"
+check "a list says this copy's SERVICES differ from the server's" grep -q "differs from what the server keeps" "$W/svc-list5a.out"
+check "…and api, still in the server's, isn't marked as taken out" bash -c "grep -Eq '^  api +running since ' '$W/svc-list5a.out' && ! grep -q 'no longer in SERVICES' '$W/svc-list5a.out'"
+ab services start > "$W/svc-start3.out"
+check "start, all: only what SERVICES has"       bash -c "grep -q '  web: already running' '$W/svc-start3.out' && ! grep -q '  api' '$W/svc-start3.out'"
 ab services > "$W/svc-list5.out"
 check "taken out while running: listed, and said" run_has "$W/svc-list5.out" "^  api +running since .*no longer in SERVICES"
 check "…stopped ones taken out aren't listed"    bash -c "! grep -qE '^  (bad|gone) ' '$W/svc-list5.out'"
-ab services start > "$W/svc-start3.out"
-check "start, all: only what SERVICES has"       bash -c "grep -q '  web: already running' '$W/svc-start3.out' && ! grep -q '  api' '$W/svc-start3.out'"
+check "…and no note: the server has this copy's now" bash -c "! grep -q 'differs from' '$W/svc-list5.out'"
 ab services stop > "$W/svc-stopall.out"
 check "stop, all: stops that one too"            bash -c "grep -q '  api: stopped' '$W/svc-stopall.out' && grep -q '  web: stopped' '$W/svc-stopall.out'"
 check "…no service sessions are left"            [ -z "$(run_sessions)" ]
 check "…nothing answers"                         run_down "$RUN_P1" "$RUN_P2"
 cp "$W/run-conf" "$P/.agentbox.conf"
+ab services > "$W/svc-list6a.out"
+check "no SERVICES here: the server's stopped one is still listed" run_has "$W/svc-list6a.out" "^  web +stopped since "
+ab services stop > "$W/svc-forget.out"
+check "stop, all, from a copy with no SERVICES: the server forgets them, and says so" \
+  bash -c "grep -q 'the server forgot this project' '$W/svc-forget.out' && docker exec '$NAME' test ! -e '$RUN_DEFS'"
 ab services > "$W/svc-list6.out"
-check "no SERVICES: says there are none, and how to add them" \
+check "then: says there are none, and how to add them" \
   bash -c "grep -q 'No services for this project' '$W/svc-list6.out' && grep -q 'list them in SERVICES' '$W/svc-list6.out'"
 check "…stop has nothing to do, and says so"    bash -c "'$AB' -C '$P' services stop | grep -q \"None of this project's services is running\""
 check "…start says to list them first"          run_fails_with "$W/svc-start-none.out" "list them in SERVICES" ab services start
@@ -224,6 +255,13 @@ check "…the steps name that host"               grep -q 'and pick e2ebox' "$W/
 AGENTBOX_HOST=e2ebox AGENTBOX_USER=agent "$AB" -C "$P" vscode > "$W/vsc5b.out"
 check "…it logs in as another user: said, not changed" \
   bash -c "grep -q 'logs in as root, and agentbox as agent' '$W/vsc5b.out' && [ \"\$(cksum < '$RUN_CFG')\" = '$RUN_SUM' ]"
+check "…it names no key, and agentbox connects with its own: said, with the line to add" \
+  bash -c "grep -q \"doesn't name agentbox's key\" '$W/vsc5.out' && grep -qx '  IdentityFile $W/key' '$W/vsc5.out'"
+printf 'Host e2ebox\n  HostName 127.0.0.1\n  Port %s\n  User root\n  IdentityFile %s\n' "$PORT" "$W/key" > "$RUN_CFG"
+AGENTBOX_HOST=e2ebox "$AB" -C "$P" vscode > "$W/vsc5c.out"
+check "…with the key in it: no note"            bash -c "grep -q 'nothing was written' '$W/vsc5c.out' && ! grep -q \"doesn't name agentbox's key\" '$W/vsc5c.out'"
+check "…and VS Code's ssh, with only that entry, gets in" \
+  ssh -F "$RUN_CFG" -o UserKnownHostsFile="$W/known_hosts" -o LogLevel=ERROR -o BatchMode=yes e2ebox true
 printf 'Include %s\n' "$W/run-included.conf" > "$RUN_CFG"
 printf 'Host viainclude\n  HostName 127.0.0.1\n' > "$W/run-included.conf"
 RUN_SUM="$(cksum < "$RUN_CFG")"

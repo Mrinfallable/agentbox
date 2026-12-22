@@ -44,8 +44,9 @@ Then, day to day:
   say they're run from the laptop.
 
 While the server is home, `agentbox push` refuses, so an old laptop copy can't overwrite your
-work there. `agentbox pull --apply` makes the laptop's copy match the server's (the server's
-version wins wherever they differ, and yours goes to a backup), for a backup or offline work.
+work there. `agentbox pull --apply` makes the laptop's copy match the server's, for a backup or
+offline work: its files, its git commits and branches (`.git`), and its databases
+(`SQLITE_DBS`). The server's version wins wherever they differ, and yours goes to a backup.
 
 - `agentbox home server` needs a push first, with nothing changed on either side since the last
   push or pull: it lists what did, and says to push or pull first, so both copies match when the
@@ -55,8 +56,10 @@ version wins wherever they differ, and yours goes to a backup), for a backup or 
   `agentbox status` says it too.
 - To work on the laptop for a while (on a plane, say): `agentbox pull --apply`, then
   `agentbox home laptop`, edit, `agentbox push` when you're back online, then
-  `agentbox home server` again. `home laptop` tells you if the server has changes this computer
-  hasn't got.
+  `agentbox home server` again. `home laptop` first checks that this computer has everything
+  the server has (files, commits, databases), and until it has, it lists what's missing, says
+  to pull, and leaves the home on the server. From a computer with no record of the project
+  (another one, or this one after its records were lost), it says to pull first.
 - Your laptop copy goes stale while the server is home: treat it as a backup, and don't edit
   both.
 
@@ -146,7 +149,7 @@ agentbox login             sign Claude in on the server (once)
 
 agentbox home              where this project lives: the laptop (you push to the server) or the server
 agentbox home server       make the server its home: you work there, push refuses, pull brings a copy back
-agentbox home laptop       move the home back to this computer
+agentbox home laptop       move the home back to this computer, once it has all the server's work
 
 agentbox start [name]      start Claude with Remote Control in a tmux session on the server
 agentbox attach [name]     the session's terminal (Ctrl-b then d leaves it running)
@@ -160,7 +163,8 @@ agentbox services logs NAME [-f]   one's output; -f keeps following it
 agentbox vscode [NAME]     VS Code on this computer, on the server (Remote-SSH): adds Host NAME (default agentbox) to ~/.ssh/config
 agentbox vscode tunnel [NAME]   VS Code in a browser on any computer (vscode.dev), through a tunnel the server keeps open
 
-agentbox viz               the dashboard of the server's agents, in your browser (reconnects; Ctrl-C closes)
+agentbox viz               the dashboard of the server's agents, in your browser (reconnects; Ctrl-C closes);
+                           on the server itself, it starts or opens the server's own
 agentbox viz --here        the same page for the agents on this computer (Ctrl-C stops it)
 agentbox viz --no-browser  print its address instead of opening it
 agentbox viz update        send this agentbox and its dashboard to the server, and restart it
@@ -276,6 +280,7 @@ and set `AGENTBOX_USER="root"`. (agentbox stops with this advice if it meets the
 Host homebox
   HostName ssh.example.com
   User root
+  IdentityFile ~/.ssh/agentbox_ed25519
   ProxyCommand cloudflared access ssh --hostname %h
 ```
 
@@ -320,12 +325,18 @@ screen):
 - No screen at all, such as an SSH login to a headless machine: it prints the `ssh -L` command
   to run on the computer in front of you, then the page is at the same address there.
 
+**On the server itself** (in VS Code's terminal there, say), `agentbox viz` uses the server's
+own dashboard, the one your laptop's `agentbox viz` opens: on port 7788, with the settings the
+laptop last started it with (`AGENTVIZ_ALLOW_HOSTS` included). It starts it if it isn't
+running, prints its address and opens it with `$BROWSER` (VS Code forwards the port), and
+leaves it running. `agentbox viz stop` there stops it. That machine counts as the server when no
+server is set there (`AGENTBOX_HOST` is empty) and a push has been made to it.
+
 **The agents on this computer:** `agentbox viz --here` and `agentbox watch --here` show the
 agents running where you type them, with no server involved: `viz --here` serves the page on
 `localhost:17788` (`AGENTVIZ_LOCAL_PORT`) until Ctrl-C, and opens it the same way as above.
-When no server is set (`AGENTBOX_HOST` is empty), `viz` and `watch` do this by themselves, so
-in a terminal on the server itself (VS Code's, say) they show the server's agents, and VS Code
-forwards the port to your computer.
+When no server is set, `watch` does this by itself, and so does `viz` on a computer no push
+has been made to.
 
 **In the terminal instead:** `agentbox watch` runs the dashboard's terminal view, `workflows`,
 on the server and shows it here over SSH: the same runs, phases and agents, with no browser
@@ -338,7 +349,12 @@ sessions with agents, and `-s ID` picks one.
   commands in `~/.local/bin` there, and restarts it. `agentbox viz stop` stops it.
 - `agentbox status` says whether it is running. A dashboard started with other settings
   (`AGENTVIZ_PORT`, `AGENTVIZ_ALLOW_HOSTS`) is started again with the new ones the next time
-  `agentbox viz` runs.
+  `agentbox viz` runs from the laptop.
+- **After the server restarts,** the dashboard starts again by itself, with the same settings,
+  if it was running before (not stopped with `agentbox viz stop`): the `@reboot` line in your
+  crontab there (the one `agentbox services` uses, added when the dashboard starts if cron is
+  installed; `agentbox setup` installs it) does it. So vscode.dev's forwarded port works again
+  without anyone running `agentbox viz` from the laptop.
 - The dashboard needs Python 3.12 or later where it runs: on the server, and on this computer
   for `--here`. Ubuntu 24.04 has it.
 
@@ -376,15 +392,17 @@ On a phone the page shows the list or one session at a time, with a link back.
 
 ### Opening it from anywhere
 
-- **From your laptop:** `agentbox viz`, as above, or `agentbox viz` in a VS Code terminal on the
-  server (VS Code forwards the port). The page is at `http://localhost:17788`.
+- **From your laptop:** `agentbox viz`, as above (the page is at `http://localhost:17788`), or
+  `agentbox viz` in a VS Code terminal on the server, which opens the server's dashboard on
+  port 7788 (VS Code forwards it).
 - **From vscode.dev,** in any browser: forward the dashboard's port, 7788, in the Ports panel,
   and open the address VS Code gives you, which looks like
   `https://<id>-7788.<region>.devtunnels.ms`. The dashboard answers only to `localhost` and
   the like unless told otherwise, so first set `AGENTVIZ_ALLOW_HOSTS="*.devtunnels.ms"` in
   `~/.config/agentbox/config` on your laptop (`agentbox init` leaves that line there, behind a
-  `#`) and run `agentbox viz update`, which restarts the server's dashboard with it. Keep the forwarded port private (VS Code's default), so only your
-  GitHub account can open it.
+  `#`) and run `agentbox viz update`, which restarts the server's dashboard with it. It keeps
+  that setting after the server restarts, and `agentbox viz` on the server keeps it too. Keep
+  the forwarded port private (VS Code's default), so only your GitHub account can open it.
 
 ### How the controls are kept to you
 
@@ -392,15 +410,26 @@ The Agents view can start programs on the server, so the dashboard guards it:
 
 - It listens on the server's loopback address only. The firewall lets in only SSH, so the ways
   in are your SSH tunnel and VS Code's forwarded ports.
+- It answers only to programs run by its own user (or root). Loopback is open to every program
+  on the machine, whoever runs it, so on Linux the dashboard asks the kernel who owns each
+  connection (`/proc/net/tcp`) and refuses everyone else: other users and services on the server
+  get neither the page nor the token. Your ways in all run as you: SSH works as the user it
+  logged in, and so do VS Code's port forwarding and its tunnel.
 - It answers only when the page was asked for as `localhost`, `127.0.0.1` or the like (plus
   the names you allow). That stops a trick called DNS rebinding, where another website points
   its own name at your computer to read the page.
 - Every action (a POST) needs the dashboard's token: a random value kept in
   `~/.agentbox/dashboard-token` on the server, made on first start and readable only by you.
-  The page reads it from the dashboard itself; a page from any other site can't, because the
-  browser won't let it read the answer.
+  The page reads it from the dashboard itself, which hands it only to your own programs; a page
+  from any other site can't read it, because the browser won't let it read the answer. Where
+  the dashboard can't tell who is asking (on a Mac, for `agentbox viz --here`), it gives the
+  token to no one, and its Agents view there only watches.
 - Actions must be sent as JSON (an HTML form on another site can't send that), and when the
-  browser says which page sent one, it must be the dashboard's own.
+  browser says which page sent one, it must be the dashboard's own: the same name and port the
+  request was sent to, so a page on another local port (a dev server, say) can't send one.
+- A port forwarded to your laptop (`agentbox viz`'s tunnel, VS Code's Ports panel) is open to
+  every program on the laptop, as any local port is, and they reach the dashboard as you. On a
+  computer you share with other people, close the tunnel when you're done.
 - Commands run without a shell, and the page can only name sessions tmux lists, folders from
   the list above, and files that `git status` lists.
 - `AGENTVIZ_ALLOW_HOSTS` takes only names whose last two parts are spelled out
@@ -449,8 +478,9 @@ agentbox services logs NAME [-f]    the end of one's output; -f keeps following 
 - **After a reboot,** what was running starts again. `services start` adds one line to your
   crontab on the server (`@reboot ...`, marked `# agentbox: start services after a reboot`)
   that does it for every project with services. It is added once, however often you start
-  them, and taken out when no project has services any more. `agentbox setup` installs and turns
-  on cron; on a server set up before, the first `services start` installs it.
+  them, and taken out when no project has services any more and the dashboard isn't running.
+  The same line starts the dashboard again. `agentbox setup` installs and turns on cron; on a
+  server set up before, the first `services start` installs it.
 - **Their output** goes to `~/.agentbox/logs/<project>/<name>.log` on the server, together
   with a line from agentbox each time one starts or exits. A log is trimmed back to its last
   5 MB when it passes 20 MB.
@@ -460,9 +490,15 @@ agentbox services logs NAME [-f]    the end of one's output; -f keeps following 
 - **Opening them:** with VS Code connected to the server (Remote-SSH or vscode.dev), its Ports
   panel forwards them to you. Without VS Code, `agentbox tunnel 8000 5173` opens them at
   `localhost:18000` and `localhost:15173`.
-- Each command sends the current `SERVICES` to the server first, so after editing it,
+- `start` and `restart` send this copy's `SERVICES` to the server, so after editing it,
   `agentbox services restart NAME` runs the new command. A service you take out of `SERVICES`
   keeps running until you stop it, and the list says so.
+- `agentbox services` (the list), `logs` and `stop` change nothing the server keeps. The laptop's
+  and the server's `.agentbox.conf` can differ (while the server is home, pushes don't carry
+  edits across): the list then shows the server's services and says the two differ. From a
+  copy with no `SERVICES` at all, `start` and `restart` refuse rather than take the server's
+  away, and `stop` with no names stops them and makes the server forget them, which is how
+  you remove them for good.
 - In a terminal on the server, `agentbox services` works the same, on that machine.
 - If a service writes files into the project (uploads, logs, a cache), add them to `EXCLUDE` or
   `NO_PULL`, or every push will stop to tell you the server's copy changed.
@@ -480,7 +516,9 @@ agentbox vscode
 This makes sure `~/.ssh/config` has an entry VS Code can connect with. If `AGENTBOX_HOST` is
 already a `Host` there (or one that ssh resolves through an `Include` or a pattern), it is used
 as it is and nothing is written; agentbox only warns if that entry logs in as another user or
-port. Otherwise agentbox adds a block named `agentbox` (or the name you give:
+port, or doesn't name agentbox's key (`AGENTBOX_KEY`), and prints the line to add. agentbox
+passes its key to ssh itself, but VS Code uses only what the entry says, and with no
+`IdentityFile` it tries only your default keys. Otherwise agentbox adds a block named `agentbox` (or the name you give:
 `agentbox vscode myserver`) with the server's address, user, port and key, between
 `# >>> agentbox NAME` and `# <<< agentbox NAME` lines. It goes before your first `Host`, so a
 `Host *` further down can't override it. The file is backed up first
@@ -537,7 +575,10 @@ didn't, and any **conflicts**, changed on both sides since the last push or pull
 
 While the server is the project's home, a pull makes this copy match the server's: wherever the
 two differ the server's version wins, with no `--force`, and yours goes to the backup with a
-`rollback.sh`, as with any pull.
+`rollback.sh`, as with any pull. Its `.git` comes too (the commits and branches made there,
+git's lock files aside), and its databases (`SQLITE_DBS`, as consistent snapshots), so the
+laptop has all the work before `agentbox home laptop`. `pull` without `--apply` lists the
+branches that differ. `rollback.sh` puts back your `.git` and databases as well.
 
 Afterwards it names new migration files and changed dependency files, so you know to run them
 or reinstall.
@@ -550,15 +591,27 @@ or reinstall.
   (the first 20 and a count): files changed, new or removed there, and git branches or tags
   made there.
 
-`agentbox pull --apply` brings those changes here; then push. `agentbox push --force`
-overwrites them anyway, after saving every server file it replaces or deletes in
+`agentbox pull --apply` brings those changes here; then push. Commits made on the server
+don't come with a pull while the laptop is home: push them from the server to your git host
+and `git pull` them here, or make the server home for a moment (`agentbox home server`,
+`agentbox pull --apply`, `agentbox home laptop`), since a pull brings them then. The refusal
+says so. `agentbox push --force` overwrites them
+anyway, after saving every server file it replaces or deletes in
 `~/.agentbox/backups/<project>/<time>/` on the server, each under its full path, so
-`/srv/app/a.txt` is saved as `~/.agentbox/backups/<project>/<time>/srv/app/a.txt`. A first
-push (none recorded on this computer) sends everything, with no check.
+`/srv/app/a.txt` is saved as `~/.agentbox/backups/<project>/<time>/srv/app/a.txt`.
+
+A first push from a computer with no record of the project sends everything, with no check,
+when the folder is new to the server. When a push already put it there (from another computer,
+or from this one before its records in `~/.local/state/agentbox` were lost), the push refuses,
+because it can't tell your changes from work done on the server: `agentbox pull --apply --force`
+makes this copy match the server's (yours go to the backup), and pushes check as usual from
+then on. `push --force` sends this copy anyway, saving what it replaces first.
 
 Some files the server changes by design, so they never block a push:
-- **Databases** (`SQLITE_DBS`) go one way: every push replaces the server's copies with a
-  fresh snapshot. `push --force` saves the server's copies first.
+- **Databases** (`SQLITE_DBS`) go one way while the laptop is home: every push replaces the
+  server's copies with a fresh snapshot. `push --force` saves the server's copies first. While
+  the server is home its databases are the real ones: a pull brings them here, and
+  `home laptop` refuses while the server's differ from what this computer last sent or pulled.
 - **Env files** (`ENV_FILES`) are made from yours at every push. If someone edited the
   server's copy since the last push, the push saves that copy in the backups folder and says
   so. Put settings only the server needs in `ENV_APPEND`.
@@ -567,11 +620,13 @@ Some files the server changes by design, so they never block a push:
 - **Files the server makes by itself** (caches, logs) would block every push: add them to
   `EXCLUDE` or `NO_PULL`.
 - **git**: only branches, tags, the stash and what is checked out are compared, not the
-  files git rewrites on its own.
+  files git rewrites on its own. With no record of them (the files came by a pull), what this
+  computer has stands in, so any branch the server has that this computer hasn't counts.
 
-What never comes back: `.git` (commits made on the server stay there; to keep them, push them
-from there to your git host and pull them here), databases, env files, venvs, `node_modules`,
-and anything in `EXCLUDE` or `NO_PULL`.
+What never comes back while the laptop is home: `.git` (commits made on the server stay there;
+to keep them, push them from there to your git host and pull them here) and databases. While
+the server is home, a pull brings those too. Never: env files, venvs, `node_modules`, and
+anything in `EXCLUDE` or `NO_PULL`.
 
 ## Notifications
 
@@ -594,8 +649,9 @@ kind of session pauses and resumes at a usage limit, so check on long runs.
   listen on 127.0.0.1 too. The ways in are SSH (`agentbox tunnel`, `agentbox viz`, VS Code's
   port forwarding) and, if you set it up, VS Code's tunnel, which needs your GitHub sign-in.
 - The dashboard's Agents view can start, message and end Claude sessions on the server. It
-  answers only on the server's loopback address, and every action needs its token
-  (`~/.agentbox/dashboard-token`). Treat that file like a password.
+  answers only on the server's loopback address and only to programs run by your user (or
+  root), and every action needs its token (`~/.agentbox/dashboard-token`). Treat that file
+  like a password.
 - The SSH key is used for this server only. Host keys are accepted on first use.
 - `agentbox stop` asks before stopping a session. Nothing on the server is deleted except what
   a push replaces, and a push refuses to replace anything that changed there since the last
@@ -620,6 +676,11 @@ kind of session pauses and resumes at a usage limit, so check on long runs.
   release that draws its message box differently would need `viz/control.py` updated.
 - In a terminal on the server, agentbox treats the project as "here" only if a push put it in
   `~/.agentbox/projects.list` and no `AGENTBOX_HOST` is set there.
+- `NO_PULL` paths (uploads, caches) never come back, even while the server is home. After
+  `home laptop`, the next push replaces the server's with the laptop's: copy any uploads made
+  on the server across yourself first.
+- On a Mac, `agentbox viz --here` watches only: the dashboard can't tell which user is asking
+  there, so it gives its token to no one.
 
 ## Testing
 
@@ -631,17 +692,21 @@ It needs Docker, and doesn't touch any real server. Then it runs the extra check
 `E2E_PARTS=none` none of them:
 
 - `run.sh`: dev servers (start, a killed process coming back, stop, restart, logs, the
-  `@reboot` line, and a stand-in reboot: tmux closed, then the line's command run with cron's
-  bare environment), and VS Code: the `~/.ssh/config` block in a temporary home, and the CLI
-  download for `vscode tunnel`.
-- `sync.sh`: the push check, `push --force` backups, `agentbox home`, and agentbox run on the
-  server itself.
-- `web.sh`: the Agents view: the token and other-site rules, `--allow-host`, starting a
+  `@reboot` line, a stand-in reboot: tmux closed, then the line's command run with cron's
+  bare environment, and a look from a copy whose `SERVICES` differ), and VS Code: the
+  `~/.ssh/config` block in a temporary home (and the key note for an entry of your own), and
+  the CLI download for `vscode tunnel`.
+- `sync.sh`: the push check, `push --force` backups, `agentbox home` (with a commit and
+  database rows made on the server, and another computer with no records), and agentbox run on
+  the server itself.
+- `web.sh`: the Agents view: the token and other-site rules (another local port's page, another
+  user on the server, a dashboard that can't tell who asks), `--allow-host`, starting a
   session with a first message, one-line and multi-line messages, Esc and keys, a first message
   left unsent when Claude never gets ready, ending, and the changes view (with the 300 KB cut).
 - `whole.sh`: how the pieces fit: the status block, the help listing every command, services,
-  `home` and `vscode tunnel` on the server itself, a push's project offered in the dashboard,
-  `AGENTVIZ_ALLOW_HOSTS`, the kept session names, and `~/.local/bin` on the server's PATH.
+  `home`, `viz` and `vscode tunnel` on the server itself, a push's project offered in the
+  dashboard, `AGENTVIZ_ALLOW_HOSTS` (kept after a stand-in restart), the kept session names, and
+  `~/.local/bin` on the server's PATH.
 
 Some steps need the real world and are tested only up to that point: the GitHub sign-in and the
 systemd service of `vscode tunnel` (they need a person and systemd), a real reboot, and a real

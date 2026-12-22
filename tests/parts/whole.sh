@@ -79,6 +79,40 @@ check "without it, a devtunnels name gets 403"  [ "$(wh_code "$DT" /api/sessions
 AGENTVIZ_ALLOW_HOSTS='*.devtunnels.ms' ab viz update > "$W/whole-vizup1.out" 2>&1
 check "with it, viz update restarts the dashboard, which answers to that name" [ "$(wh_code "$DT" /api/sessions)" = 200 ]
 check "…and still only to that"                  [ "$(wh_code evil.example /api/sessions)" = 403 ]
+
+echo "   -- after the server restarts, the dashboard comes back as it was"
+wh_dt_ok() { [ "$(wh_code "$DT" /api/sessions)" = 200 ]; }
+wh_none() { on "! tmux has-session -t =agentviz 2>/dev/null"; }
+wh_closed() { on "! (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null"; }
+# A restart, as near as a container gets: tmux and all in it ends, then the @reboot line's
+# command runs with cron's bare environment. cron itself starting it can't happen here.
+on "tmux kill-server" || true
+check "a restart: the dashboard is down"         wh_closed 7788
+on "cd / && env -i HOME=/root LOGNAME=root PATH=/usr/bin:/bin SHELL=/bin/sh bash /root/.agentbox/services.sh boot"
+check "the @reboot command starts it again, still answering to vscode.dev's names" wh_until wh_dt_ok
+check "…and the boot log says so"                on "grep -q 'dashboard: started' /root/.agentbox/logs/boot.log"
+if on "command -v crontab" >/dev/null 2>&1; then
+  check "…and the crontab has that @reboot line" on "crontab -l | grep -qF '# agentbox: start services after a reboot'"
+else
+  echo "   (no cron in the container: the @reboot line itself isn't checked)"
+fi
+on "tmux kill-server" || true
+wh_srv 'agentbox viz --no-browser' > "$W/whole-srv-viz.out" 2>&1
+check "agentbox viz on the server itself: the server's dashboard, as the laptop set it" wh_until wh_dt_ok
+check "…on its port, 7788"                       grep -q 'agentviz: http://localhost:7788/' "$W/whole-srv-viz.out"
+check "…not a copy of its own on 17788"          wh_closed 17788
+check "…and it keeps running after that terminal is gone" on "tmux has-session -t =agentviz"
+wh_srv 'agentbox viz --no-browser' > "$W/whole-srv-viz2.out" 2>&1
+check "run again: the one running is used as it is" bash -c "grep -q 'agentviz is running' '$W/whole-srv-viz2.out'"
+check "viz update there: run from the laptop"   wh_fails "$W/whole-srv-vizup.out" "is run from your laptop" wh_srv 'agentbox viz update'
+wh_srv 'agentbox viz stop' > "$W/whole-srv-vizstop.out" 2>&1
+check "viz stop there stops it"                  grep -q 'agentviz stopped' "$W/whole-srv-vizstop.out"
+check "…its port is free"                        wh_closed 7788
+on "cd / && env -i HOME=/root LOGNAME=root PATH=/usr/bin:/bin SHELL=/bin/sh bash /root/.agentbox/services.sh boot"
+sleep 1
+check "…and stopped on purpose, a restart doesn't bring it back" wh_none
+AGENTVIZ_ALLOW_HOSTS='*.devtunnels.ms' ab viz update > "$W/whole-vizup1b.out" 2>&1     # as this part had it
+check "viz update from the laptop starts it again" wh_until wh_dt_ok
 mkdir -p "$W/whviz" && echo "AGENTVIZ_LOCAL_PORT=$WH_PORT" > "$W/whviz/.agentbox.conf"
 WH_P1="$(wh_pane)"
 setsid env AGENTVIZ_ALLOW_HOSTS= "$AB" -C "$W/whviz" viz --no-browser > "$W/whole-viz.out" 2>&1 &

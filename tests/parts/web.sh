@@ -3,8 +3,8 @@
 # the git changes in a folder; and the rules that keep other sites' pages out (the token,
 # JSON only, Origin, Host, --allow-host). The dashboard runs on the server container through
 # 'agentbox viz', and this part talks to it through that tunnel.
-# Ports: $VPORT+6 on this computer (between the core's and the other parts' ranges, so it
-# never meets a part running beside it), and 7790 inside the container.
+# Ports: $VPORT+6 and +7 on this computer (between the core's and the other parts' ranges, so
+# they never meet a part running beside it), and 7790 inside the container.
 
 WEB_PORT=$((VPORT + 6))
 WEB_HTTP="$W/web-http.py"
@@ -199,6 +199,40 @@ check "OPTIONS (a preflight) is refused"  [ "$(web_code OPTIONS /api/control/sta
 check "another name in Host: 403"         [ "$(web_code GET /api/token -H 'Host: evil.example')" = 403 ]
 check "--allow-host is off by default: a devtunnels name gets 403" \
   [ "$(web_code GET /api/control/sessions -H 'Host: abc123-7788.usw2.devtunnels.ms')" = 403 ]
+check "a page on another local port (a dev server's, say), with the token: 403" \
+  [ "$(web_post /api/control/end '{"name":"no-such-session"}' -H 'Origin: http://localhost:5173')" = 403 ]
+check "…the same name and another port too" \
+  [ "$(web_post /api/control/end '{"name":"no-such-session"}' -H 'Origin: http://127.0.0.1:5173')" = 403 ]
+check "…while the dashboard's own page gets past those checks" \
+  [ "$(web_post /api/control/end '{"name":"no-such-session"}' -H "Origin: http://127.0.0.1:$WEB_PORT")" = 404 ]
+
+echo "   -- another user on the server"
+# The dashboard runs as root here; the container's user 'agent' is someone else.
+as_c() { docker exec -u agent "$NAME" python3 -B /tmp/web-http.py 7788 "$@"; }
+check "another user's program asking for the token: 403" [ "$(as_c GET /api/token | head -1)" = 403 ]
+check "…told why"                         bash -c "docker exec -u agent '$NAME' python3 -B /tmp/web-http.py 7788 GET /api/token | grep -q 'answers only to programs run by root'"
+check "…nor does it see the sessions"     [ "$(as_c GET /api/sessions | head -1)" = 403 ]
+check "…nor can it act with a token it was told" \
+  [ "$(as_c POST /api/control/end '{"name":"no-such-session"}' --token "$(on "tr -d '\n' < /root/.agentbox/dashboard-token")" | head -1)" = 403 ]
+check "root's own programs still get the token there" [ "$(docker exec "$NAME" python3 -B /tmp/web-http.py 7788 GET /api/token | head -1)" = 200 ]
+check "the token file stays private to root" as_agent "! cat /root/.agentbox/dashboard-token 2>/dev/null"
+
+echo "   -- where the dashboard can't tell who is asking (no /proc/net/tcp, as on a Mac)"
+WEB_NP=$((VPORT + 7)); WEB_NPID=""
+at_exit '[ -n "$WEB_NPID" ] && kill "$WEB_NPID"'
+python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); import server; server.PROC_NET = '/nonexistent'; server.main(['--port', sys.argv[2]])" \
+  "$(dirname "$AB")/viz" "$WEB_NP" > "$W/web-noproc.log" 2>&1 &
+WEB_NPID=$!
+web_np() { python3 -B "$WEB_HTTP" "$WEB_NP" "$@"; }
+web_np_up() { [ "$(web_np GET /api/sessions 2>/dev/null | head -1)" = 200 ]; }
+check "it starts (on this computer), and watching works" web_until web_np_up
+check "…but it gives its token to no one" [ "$(web_np GET /api/token | head -1)" = 403 ]
+web_np_off() {
+  web_np GET /api/control/folders | tail -n +2 \
+    | python3 -B -c 'import json, sys; d = json.load(sys.stdin); sys.exit(not (d["controls"] is False and "tell which user" in d["controls_error"]))'
+}
+check "…and the page is told its controls are off, and why" web_np_off
+kill "$WEB_NPID" 2>/dev/null || true; wait "$WEB_NPID" 2>/dev/null || true; WEB_NPID=""
 
 echo "   -- --allow-host, for VS Code's forwarded ports"
 SRVPY=/root/.local/share/agentbox/viz/server.py

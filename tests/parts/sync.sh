@@ -34,6 +34,7 @@ check "…the removed one"               grep -Eq '^ +removed +sync-b\.txt$' "$W
 check "…the first 20 with a count"     bash -c "[ \$(grep -Ec '^ +(changed|removed|new) +[^ ]+\$' '$W/sync-refused.out') = 20 ] && grep -q '… and 7 more' '$W/sync-refused.out' && grep -q '1 changed, 1 removed, 25 new' '$W/sync-refused.out'"
 check "…the branch made there"         grep -Eq '^ +new +branch made-on-server$' "$W/sync-refused.out"
 check "…and says what to do"           grep -q "agentbox pull --apply" "$W/sync-refused.out"
+check "…and how a commit made there comes back (a pull doesn't bring it)" grep -q "push the server's commits to your git host" "$W/sync-refused.out"
 check "…and sent nothing"              on "grep -qx 'edited on the server' $P/sync-a.txt && [ ! -e $P/sync-b.txt ]"
 
 ab push --force > "$W/sync-force.out"
@@ -91,12 +92,62 @@ check "…its new file came"            test -f sync-e.txt
 HBK="$(ls -dt "$ST"/backups/pull-* | head -1)"
 check "…the replaced local file is in the local backup" grep -qx 'edited on the laptop meanwhile' "$HBK/$(printf '%s' "$P" | sed 's/[^A-Za-z0-9]/_/g')/sync-a.txt"
 
+echo "-- home: another computer, with no record of this project"
+SO="$W/sync-other-state"                              # its records: none
+check "home laptop from it: refused, before anything changes" \
+  sync_fails "$W/sync-other1.out" env AGENTBOX_STATE="$SO" "$AB" -C "$P" home laptop
+check "…saying it has no record, and to pull first" \
+  bash -c "grep -q 'no record of a push or pull' '$W/sync-other1.out' && grep -q 'agentbox pull --apply' '$W/sync-other1.out'"
+check "…and the server is still home"  docker exec "$NAME" test -f "/root/.agentbox/home-$KEY"
+
+echo "-- home: a commit and database rows made on the server come with a pull"
+# A commit made on the server (it has no git: the object and the branch are put there as git
+# would leave them), and rows its dev server added to the database.
+SBR="$(git symbolic-ref --short HEAD)"; SHA0="$(git rev-parse HEAD)"
+SHA2="$(git commit-tree "HEAD^{tree}" -p HEAD -m 'made on the server')"
+SOBJ=".git/objects/${SHA2:0:2}/${SHA2:2}"
+on "mkdir -p $P/.git/objects/${SHA2:0:2}"
+docker cp "$P/$SOBJ" "$NAME:$P/$SOBJ" >/dev/null
+rm -f -- "$P/$SOBJ"                                   # only the server has the commit now
+on "echo $SHA2 > $P/.git/refs/heads/$SBR \
+    && python3 -c \"import sqlite3; c = sqlite3.connect('$P/data/app.sqlite3'); c.executemany('insert into t values (?)', [(1000 + i,) for i in range(1000)]); c.commit()\""
+rows() { python3 -c "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('select count(*) from t').fetchone()[0])" "$1"; }
+sync_at() { [ "$(git -C "$P" rev-parse HEAD)" = "$1" ] && [ "$(rows "$P/data/app.sqlite3")" = "$2" ]; }   # HEAD, rows
+SROWS="$(rows "$P/data/app.sqlite3")"
+check "home laptop refuses while the server has work this computer hasn't" sync_fails "$W/sync-hl1.out" ab home laptop
+check "…naming the branch the commit moved"  grep -Eq "^ +moved +branch $SBR\$" "$W/sync-hl1.out"
+check "…and the database"                    grep -q "^    $P/data/app.sqlite3\$" "$W/sync-hl1.out"
+check "…and saying to pull first"            grep -q "agentbox pull --apply" "$W/sync-hl1.out"
+check "…and the server is still home"        docker exec "$NAME" test -f "/root/.agentbox/home-$KEY"
+ab pull > "$W/sync-hl-plan.out"
+check "pull, while the server is home, shows its branch will come" grep -Eq "^ +moved +branch $SBR\$" "$W/sync-hl-plan.out"
+check "…and its databases"                   grep -q 'databases (SQLITE_DBS)' "$W/sync-hl-plan.out"
+ab pull --apply > "$W/sync-hl-pull.out"
+check "pull --apply brings the commit, and the database with the server's rows" sync_at "$SHA2" $((SROWS + 1000))
+check "…the commit itself, not only the branch" git -C "$P" cat-file -e "$SHA2"
+HBK2="$(ls -dt "$ST"/backups/pull-* | head -1)"
+check "…yours kept in the backup"            [ "$(rows "$HBK2/databases$P/data/app.sqlite3")" = "$SROWS" ]
+bash "$HBK2/rollback.sh" >/dev/null
+check "its rollback puts back the branch and the database" sync_at "$SHA0" "$SROWS"
+ab pull --apply > /dev/null
+check "pull --apply again: the commit and the rows are here" sync_at "$SHA2" $((SROWS + 1000))
+
 echo "-- home: back to the laptop"
 ab home laptop > "$W/sync-home-back.out"
 check "home laptop: both records gone" \
   bash -c "[ ! -e '$ST/home-server' ] && docker exec '$NAME' test ! -e '/root/.agentbox/home-$KEY'"
 check "home says laptop"               bash -c "'$AB' -C '$P' home | grep -q '^home: laptop'"
 check "push works again"               bash -c "'$AB' -C '$P' push > /dev/null 2>&1"
+check "…and keeps the server's commit and database rows (this computer has them now)" \
+  on "[ \"\$(cat $P/.git/refs/heads/$SBR)\" = $SHA2 ] && python3 -c \"import sqlite3, sys; sys.exit(sqlite3.connect('$P/data/app.sqlite3').execute('select count(*) from t').fetchone()[0] != $((SROWS + 1000)))\""
+echo "edited on the other computer" > sync-a.txt
+check "a push from the other computer, now the server isn't home: refused too" \
+  sync_fails "$W/sync-other2.out" env AGENTBOX_STATE="$SO" "$AB" -C "$P" push
+check "…as the server has the project already" grep -q "the server already has $P" "$W/sync-other2.out"
+check "…saying how to get going"       grep -q "agentbox pull --apply --force" "$W/sync-other2.out"
+check "…and sending nothing"           on "! grep -q 'edited on the other computer' $P/sync-a.txt"
+[ ! -d "$SO" ] || rm -rf -- "$SO"
+ab push > /dev/null                                   # from this computer, with its records: as usual
 on "echo 'one more server edit' > $P/sync-e.txt"
 check "…and checks the server again"   sync_fails "$W/sync-again.out" ab push
 check "…naming the edit"               grep -Eq '^ +changed +sync-e\.txt$' "$W/sync-again.out"

@@ -10,9 +10,10 @@ The page in static/ polls a small JSON API. Most of it reads the transcripts tha
 Code writes under ~/.claude/projects. The Agents view's part (/api/control/*, in
 control.py) also starts, messages and ends Claude Code sessions in tmux, and shows the git
 changes in their folders. So the server binds loopback only and answers only to loopback
-names in the Host header (stopping DNS rebinding), and every POST must carry the token in
-~/.agentbox/dashboard-token (which the page reads from /api/token), as JSON, from no other
-site's page.
+names in the Host header (stopping DNS rebinding), answers only to programs of its own
+user (or root) where it can tell (Linux, from /proc/net/tcp), and every POST must carry the
+token in ~/.agentbox/dashboard-token (which the page reads from /api/token, given only to
+programs it knows are its user's), as JSON, from the dashboard's own page.
 
 The parsing and the state rules belong to the terminal dashboard,
 `workflows`, next to this file. This file imports it and extends its classes. It never
@@ -37,6 +38,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -1000,16 +1002,86 @@ def allow_host_problem(pattern):
     return None
 
 
-def origin_allowed(origin):
-    """A browser's Origin header: absent (not a browser's cross-site request), or a page
-    served from an address the Host check lets in."""
+def host_port(host):
+    """The port in a Host header, or None if it names none."""
+    h = host.strip()
+    if h.startswith('['):
+        rest = h[h.find(']') + 1:] if ']' in h else ''
+    else:
+        rest = h[h.find(':'):] if h.count(':') == 1 else ''
+    if rest.startswith(':') and rest[1:].isdigit():
+        return int(rest[1:])
+    return None
+
+
+def origin_allowed(origin, host):
+    """A browser's Origin header: absent (not a browser's cross-site request), or the
+    dashboard's own page: the same name and port the request was sent to (Host). A page on
+    another local port (a dev server, say) is another site, though both are loopback."""
     if origin is None:
         return True
+    if not host:
+        return False
     try:
         u = urlsplit(origin.strip())
+        oport = u.port
     except ValueError:
         return False
-    return u.scheme in ('http', 'https') and bool(u.netloc) and host_allowed(u.netloc)
+    if u.scheme not in ('http', 'https') or not u.netloc or u.username or u.password:
+        return False
+    default = 443 if u.scheme == 'https' else 80
+    if host_name(u.netloc) != host_name(host):
+        return False
+    hport = host_port(host)
+    return (oport or default) == (hport if hport is not None else default)
+
+
+# ── Who is asking ──
+# The dashboard listens on loopback, which every program on the machine can reach, whoever
+# runs it. On Linux the kernel says who owns the other end of a TCP connection
+# (/proc/net/tcp and tcp6, the "uid" column), so the dashboard answers only to programs of its
+# own user, and root. The ways in run as that user: the SSH tunnel (sshd works as the user it
+# logged in), VS Code's port forwarding and its tunnel service, a browser on this computer.
+PROC_NET = '/proc/net'
+MY_UID = os.getuid() if hasattr(os, 'getuid') else None
+
+
+def _proc_addr(addr):
+    """An (ip, port, ...) address as /proc/net/tcp{,6} writes it: each 32-bit word of the
+    address in hex, in the machine's own byte order, then the port."""
+    ip, port = addr[0], addr[1]
+    if ':' in ip:
+        words = struct.unpack('=4I', socket.inet_pton(socket.AF_INET6, ip.split('%', 1)[0]))
+        return ''.join('%08X' % w for w in words) + ':%04X' % port
+    return '%08X:%04X' % (struct.unpack('=I', socket.inet_aton(ip))[0], port)
+
+
+def peer_uid(ours, theirs):
+    """The user id that owns the other end of a TCP connection on this machine: `theirs` is
+    its address, `ours` this end's. None where that can't be told (not Linux, say)."""
+    try:
+        want = (_proc_addr(theirs), _proc_addr(ours))
+    except (OSError, ValueError, TypeError, IndexError, struct.error):
+        return None
+    for table in ('tcp', 'tcp6'):
+        try:
+            with open(os.path.join(PROC_NET, table), encoding='ascii', errors='replace') as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 7 and p[1] == want[0] and p[2] == want[1]:
+                        return int(p[7])
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def user_name(uid):
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError, TypeError):
+        return f'user {uid}'
 
 
 def etag_matches(header, etag):
@@ -1047,6 +1119,10 @@ def result_gist(result):
             return v[k]
     strings = [x for x in v.values() if isinstance(x, str) and x.strip()]
     return next((s for s in strings if len(s) >= 24), strings[0] if strings else '')
+
+
+NO_PEER = ("it can't tell which user's program is asking on this system (it reads that from "
+           "Linux's /proc/net/tcp), so it gives its token to no one and its Agents view only watches")
 
 
 class ApiError(Exception):
@@ -1104,10 +1180,25 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body, JSON_TYPE, head,
                    dict({'Content-Security-Policy': API_CSP}, **(extra or {})))
 
+    def _peer(self):
+        """True: the program asking is this dashboard's user's, or root's. False: another
+        user's. None: this system can't say."""
+        if MY_UID is None:
+            return None
+        try:
+            uid = peer_uid(self.connection.getsockname(), self.client_address)
+        except OSError:
+            return None
+        return None if uid is None else uid in (MY_UID, 0)
+
     def _handle(self, head, post=False):
         try:
             if not host_allowed(self.headers.get('Host')):
                 raise ApiError(403, 'agentviz answers only to 127.0.0.1 or localhost')
+            self.peer = self._peer()
+            if self.peer is False:
+                raise ApiError(403, f'agentviz answers only to programs run by {user_name(MY_UID)}, '
+                                    'the user it runs as' + ('' if MY_UID == 0 else ', or by root'))
             url = urlsplit(self.path)
             if post:
                 self._post(url)
@@ -1248,10 +1339,14 @@ class Handler(BaseHTTPRequestHandler):
         route = url.path.rstrip('/')
         ctl = self.server.control
         if route == '/api/token':
-            # Readable only by this dashboard's own page: the Host check stops a rebound
-            # name, and the browser keeps any other site's page from reading the answer.
+            # For this dashboard's own page only. Its user's programs (and root) can read the
+            # token file anyway: no one else gets it, and where the dashboard can't tell who
+            # is asking, no one does. The Host check stops a rebound name, and the browser
+            # keeps any other site's page from reading the answer.
             if not ctl.token:
                 raise ApiError(503, f'the dashboard has no token, so its controls are off: {ctl.token_error}')
+            if self.peer is not True:
+                raise ApiError(403, f'the dashboard keeps its token to itself here: {NO_PEER}')
             return self._json(200, {'token': ctl.token}, head, {'Cache-Control': 'no-store'})
         if route == '/api/control/sessions':
             return self._json(200, ctl.sessions(), head)
@@ -1260,9 +1355,11 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/api/control/folders':
             return self._json(200, {'folders': ctl.folders(fresh=True), 'home': control.home(),
                                     'next_name': ctl.next_name() if control.tmux_ok() else 'agent-1',
-                                    'tmux': control.tmux_ok(), 'controls': bool(ctl.token),
+                                    'tmux': control.tmux_ok(),
+                                    'controls': bool(ctl.token) and self.peer is True,
                                     'ready_timeout': ctl.ready_timeout,
-                                    'controls_error': ctl.token_error}, head)
+                                    'controls_error': ctl.token_error or
+                                    (NO_PEER if self.peer is not True else None)}, head)
         if route == '/api/control/changes':
             return self._json(200, ctl.changes(self._one(q, 'folder')), head)
         if route == '/api/control/diff':
@@ -1273,8 +1370,8 @@ class Handler(BaseHTTPRequestHandler):
         """Every POST runs a command, so before anything else: a page from an allowed
         address (Origin), a JSON body (an HTML form can't send one), and the token."""
         ctl = self.server.control
-        if not origin_allowed(self.headers.get('Origin')):
-            raise ApiError(403, "refused: the request came from another site's page")
+        if not origin_allowed(self.headers.get('Origin'), self.headers.get('Host')):
+            raise ApiError(403, "refused: the request came from a page other than the dashboard's own")
         ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
         if ctype != 'application/json':
             raise ApiError(403, 'refused: the dashboard takes requests as application/json only')

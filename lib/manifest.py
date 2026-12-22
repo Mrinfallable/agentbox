@@ -34,6 +34,9 @@ For pushes, which must not overwrite what changed on the server since the baseli
       computer, now) has just as <now> has it is left out: a push wouldn't touch it. Any
       path may be "" (no refs check, or no such filter). Exit 3 if anything changed, 4 if
       there is no baseline.
+  manifest.py gitplan <refs-here> <refs-server>
+      for a pull while the server is home (it brings .git too): the branches and tags that
+      differ, as the server's will replace these.
 """
 import os
 import re
@@ -299,8 +302,19 @@ def drift(where, baseline_path, now_path, local_path, refs_then, refs_now, refs_
     return 3 if files or git else 0
 
 
+def gitplan(here_path, server_path):
+    """For a pull while the server is home: how the server's branches differ from these."""
+    here, there = read_refs(here_path) or {}, read_refs(server_path)
+    if there is None:
+        return 0
+    found = differences(here, there, None, ('new', 'moved', 'removed'))
+    report(found, "git branches and tags: the server's come too, and win (yours go to the backup)", ref_label)
+    return 0
+
+
 if __name__ == '__main__':
-    commands = {'plan': plan, 'applied': applied, 'rebase': rebase, 'refs': refs, 'drift': drift}
+    commands = {'plan': plan, 'applied': applied, 'rebase': rebase, 'refs': refs, 'drift': drift,
+                'gitplan': gitplan}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     sys.exit(commands[sys.argv[1]](*sys.argv[2:]))
